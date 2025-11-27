@@ -221,7 +221,7 @@ function predict(strikePrice = null) {
 
   // Apply strike price adjustment
   score += strikeAdjustment;
-  
+
   // Clamp between 0.1 and 0.9 (never 100% certain)
   score = Math.max(0.1, Math.min(0.9, score));
 

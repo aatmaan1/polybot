@@ -62,9 +62,20 @@ function generateSignal(edge) {
 
 /**
  * Process edge and generate signal
+ * @param {object} prediction - Prediction object with pUp, strikePrice, currentPrice
+ * @param {number} marketOdds - Market odds (pmUp)
+ * @param {object} options - Additional context for edge calculation
  */
-function processEdge(prediction, marketOdds) {
-  const edge = calculateEdge(prediction.pUp, marketOdds);
+function processEdge(prediction, marketOdds, options = {}) {
+  const edge = calculateEdge(prediction.pUp, marketOdds, {
+    marketId: options.marketId,
+    currentPrice: prediction.currentPrice || options.currentPrice,
+    strikePrice: prediction.strikePrice || options.strikePrice,
+    timeRemainingMs: options.timeRemainingMs,
+    marketDurationMs: options.marketDurationMs,
+    orderbookUp: options.orderbookUp,
+    orderbookDown: options.orderbookDown
+  });
   const signal = generateSignal(edge);
 
   return {

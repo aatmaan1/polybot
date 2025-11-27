@@ -16,6 +16,8 @@ const { calculateEdge } = require('./src/model/edge');
 const { findMarketsByTimeframe, getMarketData } = require('./src/polymarket/market_monitor');
 const { getLiveOddsFromSlug, getLiveOddsFromTokenIds } = require('./src/polymarket/odds');
 const { formatTime } = require('./src/utils/time');
+const { getMaxPositionsPerMarket } = require('./src/bot/trading_rules');
+const { clearEdgeHistory } = require('./src/model/edge');
 
 // Colors for console output
 const colors = {
@@ -198,11 +200,22 @@ async function switchToNextMarket() {
     
     if (nextMarket) {
       const oldMarket = currentMarket?.question || currentMarket?.slug || 'Previous market';
+      const oldMarketId = currentMarket?.marketId || currentMarket?.id;
+      
+      // Clear positions for old market
+      if (oldMarketId) {
+        const positionTracker = require('./src/bot/position_tracker');
+        positionTracker.clearMarket(oldMarketId);
+      }
+      
       currentMarket = nextMarket;
       
       console.log(`${colors.green}✓ Switched to next market${colors.reset}`);
       console.log(`  Old: ${oldMarket}`);
       console.log(`  New: ${nextMarket.question || nextMarket.slug}`);
+      
+      // Clear edge history for new market
+      clearEdgeHistory();
       
       // Market data is already fetched in findLatestMarketForTimeframe using getMarketData()
       // Just log the odds if available
@@ -404,7 +417,48 @@ function displayAnalysis() {
 
   // === MODULE 2: Edge Calculation ===
   console.log(`${colors.bright}${colors.cyan}┌─ MODULE 2.3: Edge Calculation ────────────────────────────────────────┐${colors.reset}`);
-  const edge = calculateEdge(pUp, pmUp);
+  
+  // Prepare options for enhanced edge calculation
+  // Reuse currentPrice from line 250 and strikePrice from line 330 (already declared above)
+  const marketId = currentMarket?.marketId || currentMarket?.id;
+  
+  // Calculate time remaining and duration
+  let timeRemainingMs = null;
+  let marketDurationMs = null;
+  if (currentMarket?.endDate && currentMarket?.startDate) {
+    const endTime = new Date(currentMarket.endDate).getTime();
+    const startTime = new Date(currentMarket.startDate).getTime();
+    const now = Date.now();
+    timeRemainingMs = endTime - now;
+    marketDurationMs = endTime - startTime;
+  } else if (currentMarket?.endDate) {
+    const endTime = new Date(currentMarket.endDate).getTime();
+    const now = Date.now();
+    timeRemainingMs = endTime - now;
+    // Estimate duration based on timeframe
+    const timeframeDurations = {
+      '15m': 15 * 60 * 1000,
+      '1h': 60 * 60 * 1000,
+      '4h': 4 * 60 * 60 * 1000,
+      'daily': 24 * 60 * 60 * 1000,
+      'weekly': 7 * 24 * 60 * 60 * 1000
+    };
+    marketDurationMs = timeframeDurations[selectedTimeframe] || 15 * 60 * 1000;
+  }
+  
+  // Get orderbooks
+  const orderbookUp = currentMarket?.orderbooks?.up || null;
+  const orderbookDown = currentMarket?.orderbooks?.down || null;
+  
+  const edge = calculateEdge(pUp, pmUp, {
+    marketId,
+    currentPrice,
+    strikePrice,
+    timeRemainingMs,
+    marketDurationMs,
+    orderbookUp,
+    orderbookDown
+  });
   
   console.log(`│ Model Probability (pUp):    ${pUpPercent}%`);
   console.log(`│ Market Probability (pmUp):  ${pmUpPercent}%`);
@@ -412,12 +466,175 @@ function displayAnalysis() {
   
   const edgeUpPercent = (edge.edgeUp * 100).toFixed(2);
   const edgeDownPercent = (edge.edgeDown * 100).toFixed(2);
+  const rawEdgeUpPercent = edge.rawEdgeUp ? (edge.rawEdgeUp * 100).toFixed(2) : edgeUpPercent;
+  const rawEdgeDownPercent = edge.rawEdgeDown ? (edge.rawEdgeDown * 100).toFixed(2) : edgeDownPercent;
   
   const edgeUpColor = edge.edgeUp > 0 ? colors.green : colors.red;
   const edgeDownColor = edge.edgeDown > 0 ? colors.green : colors.red;
   
-  console.log(`│ Edge UP:   ${edgeUpColor}${edge.edgeUp > 0 ? '+' : ''}${edgeUpPercent}%${colors.reset} (Model ${edge.edgeUp > 0 ? 'higher' : 'lower'} than market)`);
-  console.log(`│ Edge DOWN: ${edgeDownColor}${edge.edgeDown > 0 ? '+' : ''}${edgeDownPercent}%${colors.reset} (Model ${edge.edgeDown > 0 ? 'higher' : 'lower'} than market)`);
+  console.log(`│ Raw Edge UP:   ${edgeUpColor}${edge.rawEdgeUp > 0 ? '+' : ''}${rawEdgeUpPercent}%${colors.reset}`);
+  console.log(`│ Raw Edge DOWN: ${edgeDownColor}${edge.rawEdgeDown > 0 ? '+' : ''}${rawEdgeDownPercent}%${colors.reset}`);
+  console.log(`│`);
+  console.log(`│ Adjusted Edge UP:   ${edgeUpColor}${edge.edgeUp > 0 ? '+' : ''}${edgeUpPercent}%${colors.reset} (after depth & time decay)`);
+  console.log(`│ Adjusted Edge DOWN: ${edgeDownColor}${edge.edgeDown > 0 ? '+' : ''}${edgeDownPercent}%${colors.reset} (after depth & time decay)`);
+  
+  // Display orderbook depth
+  if (edge.orderbookDepth) {
+    console.log(`│`);
+    console.log(`│ Orderbook Depth:`);
+    const depthUpPercent = (edge.orderbookDepth.up * 100).toFixed(0);
+    const depthDownPercent = (edge.orderbookDepth.down * 100).toFixed(0);
+    const depthUpColor = edge.orderbookDepth.up > 0.5 ? colors.green : colors.yellow;
+    const depthDownColor = edge.orderbookDepth.down > 0.5 ? colors.green : colors.yellow;
+    console.log(`│   UP:   ${depthUpColor}${depthUpPercent}%${colors.reset} ${edge.orderbookDepth.up > 0.5 ? '(good)' : '(low)'}`);
+    console.log(`│   DOWN: ${depthDownColor}${depthDownPercent}%${colors.reset} ${edge.orderbookDepth.down > 0.5 ? '(good)' : '(low)'}`);
+  }
+  
+  // Display orderbook consolidation
+  if (edge.orderbookConsolidation) {
+    console.log(`│`);
+    console.log(`│ ${colors.bright}Orderbook Consolidation:${colors.reset}`);
+    const consolidation = edge.orderbookConsolidation;
+    
+    if (consolidation.signal !== 'NEUTRAL') {
+      const signalColor = consolidation.signal === 'UP' ? colors.green : colors.red;
+      const strengthPercent = (consolidation.strength * 100).toFixed(0);
+      const strengthColor = consolidation.strength > 0.5 ? colors.green : consolidation.strength > 0.3 ? colors.yellow : colors.yellow;
+      
+      console.log(`│   Signal: ${signalColor}${consolidation.signal}${colors.reset} (${strengthColor}${strengthPercent}% strength${colors.reset})`);
+      console.log(`│   ${consolidation.reason}`);
+      
+      if (consolidation.upTrend !== undefined && consolidation.downTrend !== undefined) {
+        const upTrendPercent = (consolidation.upTrend * 100).toFixed(1);
+        const downTrendPercent = (consolidation.downTrend * 100).toFixed(1);
+        const upTrendColor = consolidation.upTrend > 0 ? colors.green : colors.red;
+        const downTrendColor = consolidation.downTrend > 0 ? colors.green : colors.red;
+        
+        console.log(`│   UP Trend: ${upTrendColor}${upTrendPercent > 0 ? '+' : ''}${upTrendPercent}%${colors.reset} (${upTrendPercent > 15 ? 'consolidating' : upTrendPercent > 0 ? 'growing' : 'declining'})`);
+        console.log(`│   DOWN Trend: ${downTrendColor}${downTrendPercent > 0 ? '+' : ''}${downTrendPercent}%${colors.reset} (${downTrendPercent > 15 ? 'consolidating' : downTrendPercent > 0 ? 'growing' : 'declining'})`);
+      }
+      
+      if (consolidation.upPercent !== undefined && consolidation.downPercent !== undefined) {
+        console.log(`│   Depth Distribution: UP ${(consolidation.upPercent * 100).toFixed(1)}% / DOWN ${(consolidation.downPercent * 100).toFixed(1)}%`);
+      }
+      
+      if (consolidation.consolidationWeight !== undefined && consolidation.consolidationWeight > 0.3) {
+        const weightPercent = (consolidation.consolidationWeight * 100).toFixed(0);
+        console.log(`│   ${colors.yellow}⚠ Consolidation weight: ${weightPercent}% (high impact near market end)${colors.reset}`);
+      }
+    } else {
+      console.log(`│   ${colors.yellow}No significant consolidation detected${colors.reset}`);
+    }
+  }
+  
+  // Display exit recommendations
+  if (edge.exitRecommendations) {
+    console.log(`│`);
+    console.log(`│ ${colors.bright}Exit Recommendations:${colors.reset}`);
+    
+    if (edge.exitRecommendations.up && edge.exitRecommendations.up.shouldExit) {
+      const exitStrength = (edge.exitRecommendations.up.strength * 100).toFixed(0);
+      const exitColor = edge.exitRecommendations.up.strength > 0.6 ? colors.red : colors.yellow;
+      console.log(`│   ${exitColor}⚠ EXIT UP POSITION${colors.reset} (${exitStrength}% confidence)`);
+      console.log(`│   ${edge.exitRecommendations.up.reason}`);
+    } else if (edge.exitRecommendations.up) {
+      console.log(`│   ${colors.green}✓ UP position: Hold${colors.reset} - ${edge.exitRecommendations.up.reason}`);
+    }
+    
+    if (edge.exitRecommendations.down && edge.exitRecommendations.down.shouldExit) {
+      const exitStrength = (edge.exitRecommendations.down.strength * 100).toFixed(0);
+      const exitColor = edge.exitRecommendations.down.strength > 0.6 ? colors.red : colors.yellow;
+      console.log(`│   ${exitColor}⚠ EXIT DOWN POSITION${colors.reset} (${exitStrength}% confidence)`);
+      console.log(`│   ${edge.exitRecommendations.down.reason}`);
+    } else if (edge.exitRecommendations.down) {
+      console.log(`│   ${colors.green}✓ DOWN position: Hold${colors.reset} - ${edge.exitRecommendations.down.reason}`);
+    }
+    
+    if ((!edge.exitRecommendations.up || !edge.exitRecommendations.up.shouldExit) && 
+        (!edge.exitRecommendations.down || !edge.exitRecommendations.down.shouldExit) &&
+        edge.positionLimits.upCount === 0 && edge.positionLimits.downCount === 0) {
+      console.log(`│   ${colors.yellow}No positions to exit${colors.reset}`);
+    }
+  }
+  
+  // Display time decay
+  if (edge.timeDecayFactor !== undefined) {
+    console.log(`│`);
+    const timeDecayPercent = (edge.timeDecayFactor * 100).toFixed(0);
+    const timeDecayColor = edge.timeDecayFactor > 0.7 ? colors.green : edge.timeDecayFactor > 0.4 ? colors.yellow : colors.red;
+    console.log(`│ Time Decay Factor: ${timeDecayColor}${timeDecayPercent}%${colors.reset} ${edge.timeDecayFactor > 0.7 ? '(good opportunity)' : edge.timeDecayFactor > 0.4 ? '(moderate)' : '(low opportunity)'}`);
+  }
+  
+  // Display position limits
+  if (edge.positionLimits) {
+    console.log(`│`);
+    console.log(`│ Position Limits:`);
+    console.log(`│   UP:   ${edge.positionLimits.upCount}/${getMaxPositionsPerMarket()} ${edge.positionLimits.canBuyUp ? colors.green + '(can add)' : colors.red + '(limit reached)'}${colors.reset}`);
+    console.log(`│   DOWN: ${edge.positionLimits.downCount}/${getMaxPositionsPerMarket()} ${edge.positionLimits.canBuyDown ? colors.green + '(can add)' : colors.red + '(limit reached)'}${colors.reset}`);
+  }
+  
+  // Display price validation
+  if (edge.priceValidation) {
+    console.log(`│`);
+    console.log(`│ Price Validation:`);
+    const upValidColor = edge.priceValidation.up.valid ? colors.green : colors.red;
+    const downValidColor = edge.priceValidation.down.valid ? colors.green : colors.red;
+    console.log(`│   BUY_UP:   ${upValidColor}${edge.priceValidation.up.valid ? 'VALID' : 'INVALID'}${colors.reset} - ${edge.priceValidation.up.reason}`);
+    console.log(`│   BUY_DOWN: ${downValidColor}${edge.priceValidation.down.valid ? 'VALID' : 'INVALID'}${colors.reset} - ${edge.priceValidation.down.reason}`);
+  }
+  
+  // Display cumulative signal tracker
+  if (edge.signalPosition !== undefined) {
+    console.log(`│`);
+    console.log(`│ ${colors.bright}Cumulative Signal Position:${colors.reset}`);
+    
+    // Bar chart visualization
+    const barChart = edge.signalBarChart || '';
+    const positionPercent = edge.signalAdjustedPosition !== undefined 
+      ? (edge.signalAdjustedPosition * 100).toFixed(1)
+      : (edge.signalPosition * 100).toFixed(1);
+    
+    // Determine color based on position
+    let positionColor = colors.yellow;
+    if (edge.signalAdjustedPosition > 0.3) positionColor = colors.green;
+    else if (edge.signalAdjustedPosition < -0.3) positionColor = colors.red;
+    
+    console.log(`│   Position: ${positionColor}${positionPercent}%${colors.reset} ${edge.signalAdjustedPosition > 0 ? '(UP bias)' : edge.signalAdjustedPosition < 0 ? '(DOWN bias)' : '(neutral)'}`);
+    
+    if (barChart) {
+      console.log(`│   ${colors.cyan}DOWN${colors.reset} ${barChart} ${colors.cyan}UP${colors.reset}`);
+    }
+    
+    // Show momentum
+    if (edge.signalMomentum !== undefined && Math.abs(edge.signalMomentum) > 0.05) {
+      const momentumColor = edge.signalMomentum > 0 ? colors.green : colors.red;
+      const momentumPercent = (edge.signalMomentum * 100).toFixed(1);
+      console.log(`│   Momentum: ${momentumColor}${edge.signalMomentum > 0 ? '+' : ''}${momentumPercent}%${colors.reset} ${edge.signalMomentum > 0 ? '(moving UP)' : '(moving DOWN)'}`);
+    }
+    
+    // Show time boost
+    if (edge.signalTimeBoost !== undefined && edge.signalTimeBoost > 0.1) {
+      const timeBoostPercent = (edge.signalTimeBoost * 100).toFixed(0);
+      const timeBoostColor = edge.signalTimeBoost > 0.5 ? colors.green : colors.yellow;
+      console.log(`│   Time Boost: ${timeBoostColor}${timeBoostPercent}%${colors.reset} ${edge.signalTimeBoost > 0.5 ? '(strong - near end)' : '(moderate)'}`);
+    }
+    
+    // Show position history trend
+    if (edge.signalHistory && edge.signalHistory.length >= 3) {
+      const recent = edge.signalHistory.slice(-3);
+      const trend = recent[recent.length - 1] - recent[0];
+      if (Math.abs(trend) > 0.05) {
+        const trendColor = trend > 0 ? colors.green : colors.red;
+        const trendPercent = (trend * 100).toFixed(1);
+        console.log(`│   Trend (last 3): ${trendColor}${trend > 0 ? '+' : ''}${trendPercent}%${colors.reset} ${trend > 0 ? '(strengthening UP)' : '(strengthening DOWN)'}`);
+      }
+    }
+  }
+  
+  // Display stability
+  console.log(`│`);
+  const stableColor = edge.stable ? colors.green : colors.yellow;
+  console.log(`│ Signal Stability: ${stableColor}${edge.stable ? 'STABLE' : 'UNSTABLE'}${colors.reset} ${edge.stable ? '(confirmed)' : '(waiting for confirmation)'}`);
   console.log(`│`);
   
   // Visual comparison
@@ -655,6 +872,8 @@ async function runSandbox() {
     currentMarket = await findLatestMarketForTimeframe(selectedTimeframe);
     if (currentMarket) {
       console.log(`${colors.green}✓ Market ready: ${currentMarket.question || currentMarket.slug}${colors.reset}\n`);
+      // Clear edge history when switching to new market
+      clearEdgeHistory();
     } else {
       console.log(`${colors.yellow}⚠ No market found for ${selectedTimeframe} - will retry periodically${colors.reset}\n`);
     }

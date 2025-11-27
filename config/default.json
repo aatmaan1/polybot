@@ -4,6 +4,12 @@
     "maxPositionSize": 100,
     "cooldownSeconds": 60
   },
+  "trading": {
+    "betSize": 1,
+    "maxPositionsPerMarket": 3,
+    "stopLossThreshold": 0.25,
+    "takeProfitThreshold": 0.25
+  },
   "urls": {
     "binanceWs": "wss://stream.binance.com:9443/ws/btcusdt@",
     "binanceRest": "https://api.binance.com/api/v3",
