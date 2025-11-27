@@ -79,7 +79,9 @@ class PolyBot {
       }
 
       // 2. Compute model probability (MODULE 2)
-      const prediction = predict();
+      // Get strike price from current market if available
+      const strikePrice = this.currentMarket?.strikePrice || null;
+      const prediction = predict(strikePrice);
       logger.prediction(prediction);
 
       // 3. Read market odds from Polymarket (MODULE 3)

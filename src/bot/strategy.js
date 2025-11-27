@@ -14,21 +14,21 @@ const { calculateEdge } = require('../model/edge');
 function generateSignal(edge) {
   const minEdge = getThreshold('minEdge') || 0.05;
 
-  if (edge.action === 'NO_ACTION') {
+  if (edge.action === 'NO_TRADE') {
     return {
       action: 'HOLD',
       reason: edge.reason,
-      edge: edge.edge_up
+      edge: edge.edgeUp
     };
   }
 
   // Check if edge meets minimum threshold
-  const edgeMagnitude = Math.abs(edge.edge_up);
+  const edgeMagnitude = Math.abs(edge.edgeUp);
   if (edgeMagnitude < minEdge) {
     return {
       action: 'HOLD',
       reason: `Edge ${(edgeMagnitude * 100).toFixed(1)}% below minimum threshold ${(minEdge * 100).toFixed(1)}%`,
-      edge: edge.edge_up
+      edge: edge.edgeUp
     };
   }
 
@@ -38,7 +38,7 @@ function generateSignal(edge) {
       action: 'BUY_UP',
       side: 'BUY',
       outcome: 'UP',
-      edge: edge.edge_up,
+      edge: edge.edgeUp,
       reason: edge.reason,
       confidence: Math.min(edgeMagnitude * 10, 1.0) // Scale to 0-1
     };
@@ -47,7 +47,7 @@ function generateSignal(edge) {
       action: 'BUY_DOWN',
       side: 'BUY',
       outcome: 'DOWN',
-      edge: edge.edge_down,
+      edge: edge.edgeDown,
       reason: edge.reason,
       confidence: Math.min(edgeMagnitude * 10, 1.0)
     };
@@ -56,7 +56,7 @@ function generateSignal(edge) {
   return {
     action: 'HOLD',
     reason: 'Unknown edge action',
-    edge: edge.edge_up
+    edge: edge.edgeUp
   };
 }
 
@@ -64,7 +64,7 @@ function generateSignal(edge) {
  * Process edge and generate signal
  */
 function processEdge(prediction, marketOdds) {
-  const edge = calculateEdge(prediction.p_up, marketOdds);
+  const edge = calculateEdge(prediction.pUp, marketOdds);
   const signal = generateSignal(edge);
 
   return {

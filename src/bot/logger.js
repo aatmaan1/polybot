@@ -74,7 +74,7 @@ class Logger {
    * Log model prediction
    */
   prediction(prediction) {
-    this.log('PREDICTION', `Model prediction: UP=${(prediction.p_up * 100).toFixed(1)}%`, prediction);
+    this.log('PREDICTION', `Model prediction: UP=${(prediction.pUp * 100).toFixed(1)}%`, prediction);
   }
 
   /**

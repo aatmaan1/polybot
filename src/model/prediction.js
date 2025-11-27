@@ -1,10 +1,12 @@
 /**
  * MODULE 2: Prediction model
- * Combines multi-timeframe features into p_up and p_down probabilities
- * Uses weighted signals from 1m, 15m, 1h, 4h, and 1d timeframes
+ * Predicts probability that BTC will beat the strike price (UP outcome)
+ * Uses strike price and current price to determine required direction
+ * Combines multi-timeframe features into probability of beating strike
  */
 
 const { extractFeatures } = require('./features');
+const state = require('../data/state');
 
 /**
  * Calculate momentum score from a momentum object
@@ -26,6 +28,32 @@ function getMomentumScore(momentum) {
   else if (momentum.slow < 0) score -= 0.03;
   
   return score;
+}
+
+/**
+ * Calculate probability adjustment based on distance to strike price
+ * @param {number} currentPrice - Current BTC price
+ * @param {number} strikePrice - Strike/opening price to beat
+ * @returns {number} Adjustment factor (-1 to +1)
+ */
+function calculateStrikePriceAdjustment(currentPrice, strikePrice) {
+  if (!currentPrice || !strikePrice) return 0;
+  
+  const priceDiff = currentPrice - strikePrice;
+  const priceDiffPercent = (priceDiff / strikePrice) * 100;
+  
+  // If already above strike, we have advantage (but need to maintain)
+  if (priceDiffPercent > 0.5) {
+    // Already 0.5%+ above strike - favorable position
+    return Math.min(priceDiffPercent / 10, 0.15); // Max +15% boost
+  } else if (priceDiffPercent < -0.5) {
+    // Below strike - need upward movement
+    // The further below, the harder it is to beat strike
+    return Math.max(priceDiffPercent / 10, -0.15); // Max -15% penalty
+  }
+  
+  // Very close to strike (within 0.5%) - neutral
+  return 0;
 }
 
 /**
@@ -51,13 +79,24 @@ function getSupportResistanceScore(sr) {
 
 /**
  * Multi-timeframe probability model
- * Returns { p_up, p_down } where p_up + p_down = 1.0
+ * Predicts probability of beating strike price (UP outcome)
+ * @param {number} strikePrice - Strike/opening price to beat (optional)
+ * @returns {object} { pUp, pDown } where pUp = probability of beating strike
  */
-function predict() {
+function predict(strikePrice = null) {
   const features = extractFeatures();
   
   if (!features) {
-    return { p_up: 0.5, p_down: 0.5 };
+    return { pUp: 0.5, pDown: 0.5, strikePrice: strikePrice || null };
+  }
+
+  // Get current price
+  const currentPrice = state.getCurrentPrice();
+  
+  // If we have strike price, adjust prediction based on distance to strike
+  let strikeAdjustment = 0;
+  if (strikePrice && currentPrice) {
+    strikeAdjustment = calculateStrikePriceAdjustment(currentPrice, strikePrice);
   }
 
   let score = 0.5; // Start neutral (50/50)
@@ -180,12 +219,18 @@ function predict() {
     }
   }
 
+  // Apply strike price adjustment
+  score += strikeAdjustment;
+  
   // Clamp between 0.1 and 0.9 (never 100% certain)
   score = Math.max(0.1, Math.min(0.9, score));
 
   return {
-    p_up: score,
-    p_down: 1 - score,
+    pUp: score, // Probability of beating strike price (UP outcome)
+    pDown: 1 - score, // Probability of NOT beating strike price (DOWN outcome)
+    strikePrice: strikePrice || null,
+    currentPrice: currentPrice || null,
+    strikeAdjustment: strikeAdjustment,
     features, // Include features for debugging
     timestamp: Date.now()
   };
