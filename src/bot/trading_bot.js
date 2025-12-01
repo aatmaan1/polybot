@@ -1,12 +1,28 @@
 /**
  * MODULE 4: Trading Bot
  * Executes trades based on signals, following trading rules
+ * 
+ * Includes automatic redemption of tokens when markets close!
  */
 
 const clob = require('../polymarket/clob');
 const positionTracker = require('./position_tracker');
 const tradingRules = require('./trading_rules');
 const logger = require('./logger');
+const redemptionService = require('./redemption_service');
+const { isTradingEnabled } = require('../utils/config');
+
+// Colors for console output
+const colors = {
+  reset: '\x1b[0m',
+  bright: '\x1b[1m',
+  green: '\x1b[32m',
+  yellow: '\x1b[33m',
+  blue: '\x1b[34m',
+  cyan: '\x1b[36m',
+  red: '\x1b[31m',
+  magenta: '\x1b[35m'
+};
 
 class TradingBot {
   constructor() {
@@ -22,8 +38,12 @@ class TradingBot {
     try {
       // Initialize CLOB client
       await clob.initialize();
+      
+      // Initialize redemption service
+      await redemptionService.initialize();
+      
       this.initialized = true;
-      logger.info('Trading bot initialized successfully');
+      logger.info('Trading bot initialized successfully (with redemption service)');
     } catch (error) {
       logger.error('Failed to initialize trading bot', { error: error.message });
       throw error;
@@ -39,6 +59,16 @@ class TradingBot {
   async executeTrade(signal, market) {
     if (!this.initialized) {
       await this.initialize();
+    }
+
+    // Check if trading is enabled
+    if (!isTradingEnabled()) {
+      logger.info('Trading disabled - Analysis only mode. Would have executed:', {
+        action: signal?.action,
+        edge: signal?.edge,
+        reason: signal?.reason
+      });
+      return null;
     }
 
     // Validate signal
@@ -116,45 +146,94 @@ class TradingBot {
     }
 
     try {
-      // Place buy order
-      // CLOB API uses format: conditionId-tokenIndex for token_id
-      const cleanConditionId = marketId.toString().replace(/^0x/i, '');
-      const tokenIdForCLOB = `${cleanConditionId}-${tokenIndex}`;
+      // Get actual token ID (required for order placement)
+      // Use actual ERC1155 token ID, not conditionId-tokenIndex format
+      let actualTokenId = tokenId;
+      if (!actualTokenId || actualTokenId.toString().length < 10) {
+        // Try to get from market data
+        if (direction === 'UP') {
+          actualTokenId = market.upTokenId || market.clobTokenIds?.[market.upTokenIndex || 0];
+        } else {
+          actualTokenId = market.downTokenId || market.clobTokenIds?.[market.downTokenIndex || 1];
+        }
+      }
+
+      if (!actualTokenId || actualTokenId.toString().length < 10) {
+        logger.error('Cannot place order - missing actual token ID', {
+          marketId,
+          direction,
+          tokenIndex,
+          market: {
+            upTokenId: market.upTokenId,
+            downTokenId: market.downTokenId,
+            clobTokenIds: market.clobTokenIds
+          }
+        });
+        return null;
+      }
+
+      // Ensure minimum order size (5 tokens minimum)
+      const minSize = 5.0;
+      const adjustedSize = Math.max(minSize, positionSize);
+      const adjustedBetSizeUSD = adjustedSize * entryPrice;
 
       logger.info('Placing buy order', {
         marketId,
         direction,
-        tokenIdForCLOB,
-        positionSize: positionSize.toFixed(6),
+        actualTokenId: actualTokenId.toString().substring(0, 20) + '...',
+        positionSize: adjustedSize.toFixed(6),
         entryPrice: entryPrice.toFixed(6),
-        betSizeUSD
+        betSizeUSD: adjustedBetSizeUSD.toFixed(2)
       });
 
-      const order = await clob.client.createOrder({
-        token_id: tokenIdForCLOB,
-        price: entryPrice.toString(),
-        side: 'BUY',
-        size: positionSize.toFixed(6),
-        fee_rate_bps: 0 // Adjust based on your fee tier
-      });
-
-      if (!order) {
-        logger.error('Order placement returned null');
+      // Use the fixed placeBuyOrder method which handles:
+      // - On-chain nonce retrieval
+      // - Proper expiration ("0" for GTC)
+      // - Correct tokenID format
+      // - Order submission
+      const orderResponse = await clob.placeBuyOrder(
+        marketId,
+        actualTokenId, // Use actual ERC1155 token ID
+        adjustedSize.toFixed(6), // Ensure minimum size
+        entryPrice.toString()
+      );
+      
+      if (!orderResponse || !orderResponse.submitted) {
+        logger.error('Order placement failed', {
+          orderResponse,
+          error: orderResponse?.response?.error
+        });
         return null;
       }
-
-      const orderId = order.order_id || order.id || order.hash;
       
-      // Record position in tracker
+      const order = orderResponse;
+
+      // Extract order ID from submitted order
+      const orderId = order.order_id || order.response?.orderID || order.id || order.hash || order.signature;
+      const txHash = order.response?.hash || order.response?.txHash || order.response?.transaction_hash || orderId;
+      
+      // Generate transaction links
+      const polymarketLink = market.slug 
+        ? `https://polymarket.com/event/${market.slug}`
+        : `https://polymarket.com/event/${marketId}`;
+      const polygonExplorerLink = txHash && txHash.startsWith('0x')
+        ? `https://polygonscan.com/tx/${txHash}`
+        : null;
+      
+      // Record position in tracker with transaction info
       const position = {
         id: orderId,
         marketId,
         direction,
-        tokenId: tokenIdForCLOB,
+        tokenId: actualTokenId,
         entryPrice,
-        positionSize,
-        betSizeUSD,
+        positionSize: adjustedSize,
+        betSizeUSD: adjustedBetSizeUSD,
         timestamp: Date.now(),
+        orderId,
+        txHash,
+        polymarketLink,
+        polygonExplorerLink,
         signal: {
           action: signal.action,
           edge: signal.edge?.edgeUp || signal.edge?.edgeDown || signal.edge,
@@ -164,22 +243,88 @@ class TradingBot {
 
       positionTracker.addPosition(marketId, direction, position);
 
+      // Track market for automatic redemption when it closes
+      redemptionService.trackMarket(market, position);
+
+      // Verify order was actually placed by checking open orders
+      if (orderId) {
+        try {
+          // Wait a moment for order to propagate
+          await new Promise(resolve => setTimeout(resolve, 1000));
+          
+          const openOrders = await clob.getOpenOrders();
+          const matchingOrder = openOrders.find(o => 
+            (o.order_id === orderId || o.id === orderId || o.hash === orderId) ||
+            (o.token_id === actualTokenId && parseFloat(o.size) === parseFloat(adjustedSize.toFixed(6)))
+          );
+          
+          if (matchingOrder) {
+            console.log(`${colors.green}✓ Order verified on-chain${colors.reset}`);
+            // Update order ID if we found a better one
+            if (matchingOrder.order_id && !orderId) {
+              position.orderId = matchingOrder.order_id;
+              position.id = matchingOrder.order_id;
+            }
+          } else {
+            console.warn(`${colors.yellow}⚠️  Order not found in open orders. It may still be processing...${colors.reset}`);
+          }
+        } catch (error) {
+          console.warn(`${colors.yellow}⚠️  Could not verify order on-chain:${colors.reset}`, error.message);
+        }
+      }
+
+      // Log trade execution with transaction info
       logger.trade({
         orderId,
+        txHash,
         action: signal.action,
         direction,
         marketId,
-        positionSize: positionSize.toFixed(6),
+        positionSize: adjustedSize.toFixed(6),
         entryPrice: entryPrice.toFixed(6),
-        betSizeUSD,
-        reason: signal.reason
+        betSizeUSD: adjustedBetSizeUSD,
+        reason: signal.reason,
+        polymarketLink,
+        polygonExplorerLink
       });
+
+      // Warn if order ID is still undefined
+      if (!orderId) {
+        console.warn(`\n${colors.yellow}[WARNING] Order ID is undefined! Order response structure:${colors.reset}`);
+        console.warn(JSON.stringify(order, null, 2));
+      }
+
+      // Console output for trade execution
+      console.log(`\n${colors.bright}${colors.green}═══════════════════════════════════════════════════════════════════════${colors.reset}`);
+      console.log(`${colors.bright}${colors.green}  ✅ TRADE EXECUTED SUCCESSFULLY${colors.reset}`);
+      console.log(`${colors.bright}${colors.green}═══════════════════════════════════════════════════════════════════════${colors.reset}`);
+      console.log(`${colors.green}Direction:${colors.reset} ${direction}`);
+      console.log(`${colors.green}Order ID:${colors.reset} ${orderId || colors.yellow + 'NOT FOUND - CHECK LOGS' + colors.reset}`);
+      if (txHash && txHash !== orderId) {
+        console.log(`${colors.green}Transaction Hash:${colors.reset} ${txHash}`);
+      }
+      if (!orderId) {
+        console.log(`${colors.yellow}⚠️  WARNING: Order ID not found in response. Order may not have been placed successfully.${colors.reset}`);
+        console.log(`${colors.yellow}⚠️  Please check PolyMarket account manually to verify trade execution.${colors.reset}`);
+      }
+      console.log(`${colors.green}Entry Price:${colors.reset} ${entryPrice.toFixed(6)} (${(entryPrice * 100).toFixed(2)}%)`);
+      console.log(`${colors.green}Position Size:${colors.reset} ${adjustedSize.toFixed(6)} shares`);
+      console.log(`${colors.green}Bet Size:${colors.reset} $${adjustedBetSizeUSD.toFixed(2)}`);
+      console.log(`${colors.green}Market:${colors.reset} ${market.question || market.slug || marketId}`);
+      console.log(`\n${colors.cyan}🔗 View on PolyMarket:${colors.reset} ${polymarketLink}`);
+      if (polygonExplorerLink) {
+        console.log(`${colors.cyan}🔗 View on Polygon Explorer:${colors.reset} ${polygonExplorerLink}`);
+      }
+      console.log(`${colors.bright}${colors.green}═══════════════════════════════════════════════════════════════════════${colors.reset}\n`);
 
       return {
         success: true,
         orderId,
+        txHash,
         order,
-        position
+        position,
+        polymarketLink,
+        polygonExplorerLink
       };
 
     } catch (error) {
@@ -206,6 +351,16 @@ class TradingBot {
       await this.initialize();
     }
 
+    // Check if trading is enabled
+    if (!isTradingEnabled()) {
+      logger.info('Trading disabled - Analysis only mode. Would have closed position:', {
+        marketId,
+        direction,
+        positionId
+      });
+      return null;
+    }
+
     // Get position from tracker
     const positions = positionTracker.getAllPositions(marketId);
     const positionList = positions[direction.toLowerCase()] || [];
@@ -230,38 +385,81 @@ class TradingBot {
     const positionSize = position.positionSize;
 
     try {
-      // Determine token index
-      const tokenIndex = direction === 'UP' 
-        ? (market.upTokenIndex || 0)
-        : (market.downTokenIndex || 1);
+      // Get actual token ID from position or market data
+      // Use actual ERC1155 token ID, not conditionId-tokenIndex format
+      let actualTokenId = position.tokenId;
+      
+      if (!actualTokenId || actualTokenId.toString().length < 10) {
+        // Try to get from market data
+        if (direction === 'UP') {
+          actualTokenId = market.upTokenId || market.clobTokenIds?.[market.upTokenIndex || 0];
+        } else {
+          actualTokenId = market.downTokenId || market.clobTokenIds?.[market.downTokenIndex || 1];
+        }
+      }
 
-      const cleanConditionId = marketId.toString().replace(/^0x/i, '');
-      const tokenIdForCLOB = `${cleanConditionId}-${tokenIndex}`;
+      if (!actualTokenId || actualTokenId.toString().length < 10) {
+        logger.error('Cannot close position - missing actual token ID', {
+          marketId,
+          direction,
+          positionId,
+          positionTokenId: position.tokenId,
+          market: {
+            upTokenId: market.upTokenId,
+            downTokenId: market.downTokenId,
+            clobTokenIds: market.clobTokenIds
+          }
+        });
+        return null;
+      }
+
+      // Ensure minimum order size (5 tokens minimum)
+      const minSize = 5.0;
+      const adjustedSize = Math.max(minSize, positionSize);
 
       logger.info('Closing position', {
         marketId,
         direction,
         positionId,
-        tokenIdForCLOB,
-        positionSize: positionSize.toFixed(6),
+        actualTokenId: actualTokenId.toString().substring(0, 20) + '...',
+        positionSize: adjustedSize.toFixed(6),
         entryPrice: position.entryPrice.toFixed(6),
         exitPrice: exitPrice.toFixed(6)
       });
 
-      const order = await clob.client.createOrder({
-        token_id: tokenIdForCLOB,
-        price: exitPrice.toString(),
-        side: 'SELL',
-        size: positionSize.toFixed(6),
-        fee_rate_bps: 0
-      });
-
-      if (!order) {
-        logger.error('Sell order placement returned null');
+      // Use the fixed placeSellOrder method which handles:
+      // - On-chain nonce retrieval
+      // - Proper expiration ("0" for GTC)
+      // - Correct tokenID format
+      // - Order submission
+      const orderResponse = await clob.placeSellOrder(
+        marketId,
+        actualTokenId, // Use actual ERC1155 token ID
+        adjustedSize.toFixed(6), // Ensure minimum size
+        exitPrice.toString()
+      );
+      
+      if (!orderResponse || !orderResponse.submitted) {
+        logger.error('Sell order placement failed', {
+          orderResponse,
+          error: orderResponse?.response?.error
+        });
         return null;
       }
+      
+      const order = orderResponse;
 
-      const orderId = order.order_id || order.id || order.hash;
+      // Extract order ID from submitted order
+      const orderId = order.order_id || order.response?.orderID || order.id || order.hash || order.signature;
+      const txHash = order.response?.hash || order.response?.txHash || order.response?.transaction_hash || orderId;
+
+      // Generate transaction links
+      const polymarketLink = market.slug 
+        ? `https://polymarket.com/event/${market.slug}`
+        : `https://polymarket.com/event/${marketId}`;
+      const polygonExplorerLink = txHash && txHash.startsWith('0x')
+        ? `https://polygonscan.com/tx/${txHash}`
+        : null;
 
       // Remove position from tracker
       positionTracker.removePosition(marketId, direction, positionId);
@@ -270,8 +468,29 @@ class TradingBot {
       const pnl = (exitPrice - position.entryPrice) * positionSize;
       const pnlPercent = ((exitPrice - position.entryPrice) / position.entryPrice) * 100;
 
+      // Console output for position close
+      console.log(`\n${colors.bright}${colors.yellow}═══════════════════════════════════════════════════════════════════════${colors.reset}`);
+      console.log(`${colors.bright}${colors.yellow}  🔄 POSITION CLOSED${colors.reset}`);
+      console.log(`${colors.bright}${colors.yellow}═══════════════════════════════════════════════════════════════════════${colors.reset}`);
+      console.log(`${colors.yellow}Direction:${colors.reset} ${direction}`);
+      console.log(`${colors.yellow}Order ID:${colors.reset} ${orderId}`);
+      if (txHash) {
+        console.log(`${colors.yellow}Transaction Hash:${colors.reset} ${txHash}`);
+      }
+      console.log(`${colors.yellow}Entry Price:${colors.reset} ${position.entryPrice.toFixed(6)} (${(position.entryPrice * 100).toFixed(2)}%)`);
+      console.log(`${colors.yellow}Exit Price:${colors.reset} ${exitPrice.toFixed(6)} (${(exitPrice * 100).toFixed(2)}%)`);
+      console.log(`${colors.yellow}Position Size:${colors.reset} ${positionSize.toFixed(6)} shares`);
+      const pnlColor = pnl >= 0 ? colors.green : colors.red;
+      console.log(`${colors.yellow}P&L:${colors.reset} ${pnlColor}$${pnl.toFixed(2)} (${pnlPercent >= 0 ? '+' : ''}${pnlPercent.toFixed(2)}%)${colors.reset}`);
+      console.log(`\n${colors.cyan}🔗 View on PolyMarket:${colors.reset} ${polymarketLink}`);
+      if (polygonExplorerLink) {
+        console.log(`${colors.cyan}🔗 View on Polygon Explorer:${colors.reset} ${polygonExplorerLink}`);
+      }
+      console.log(`${colors.bright}${colors.yellow}═══════════════════════════════════════════════════════════════════════${colors.reset}\n`);
+
       logger.trade({
         orderId,
+        txHash,
         action: 'SELL',
         direction,
         marketId,
@@ -280,16 +499,21 @@ class TradingBot {
         entryPrice: position.entryPrice.toFixed(6),
         exitPrice: exitPrice.toFixed(6),
         pnl: pnl.toFixed(2),
-        pnlPercent: pnlPercent.toFixed(2)
+        pnlPercent: pnlPercent.toFixed(2),
+        polymarketLink,
+        polygonExplorerLink
       });
 
       return {
         success: true,
         orderId,
+        txHash,
         order,
         pnl,
         pnlPercent,
-        position
+        position,
+        polymarketLink,
+        polygonExplorerLink
       };
 
     } catch (error) {
@@ -421,7 +645,76 @@ class TradingBot {
       initialized: this.initialized
     };
   }
+
+  /**
+   * Check and redeem tokens from expired/resolved markets
+   * Should be called periodically (e.g., every minute or every loop iteration)
+   * @returns {Promise<Array>} Array of redemption results
+   */
+  async checkAndRedeemExpiredMarkets() {
+    if (!this.initialized) {
+      await this.initialize();
+    }
+
+    try {
+      const results = await redemptionService.checkAllTrackedMarkets();
+      
+      if (results && results.length > 0) {
+        const redeemed = results.filter(r => r && r.status === 'redeemed');
+        if (redeemed.length > 0) {
+          const totalReceived = redeemed.reduce((sum, r) => sum + (r.usdcReceived || 0), 0);
+          console.log(`${colors.bright}${colors.green}💰 Redeemed ${redeemed.length} market(s), total: $${totalReceived.toFixed(2)} USDC.e${colors.reset}`);
+        }
+      }
+      
+      return results;
+    } catch (error) {
+      logger.error('Error checking expired markets', { error: error.message });
+      return [];
+    }
+  }
+
+  /**
+   * Manually redeem tokens from a specific market
+   * @param {string} slug - Market slug (e.g., 'btc-updown-15m-1764577800')
+   * @returns {Promise<object>} Redemption result
+   */
+  async redeemMarket(slug) {
+    if (!this.initialized) {
+      await this.initialize();
+    }
+
+    return redemptionService.checkMarket(slug);
+  }
+
+  /**
+   * Get all tracked markets pending redemption
+   * @returns {object} Tracked markets
+   */
+  getTrackedMarkets() {
+    return redemptionService.getTrackedMarkets();
+  }
+
+  /**
+   * Get completed redemptions
+   * @returns {Array} Completed redemptions
+   */
+  getCompletedRedemptions() {
+    return redemptionService.getCompletedRedemptions();
+  }
+
+  /**
+   * Add a market to track for redemption
+   * @param {string} slug - Market slug
+   * @param {string} conditionId - Condition ID (optional, will be fetched from Gamma)
+   * @param {Date|string} endDate - Market end date
+   * @param {string} question - Market question (optional)
+   */
+  trackMarketForRedemption(slug, conditionId, endDate, question = '') {
+    redemptionService.addMarketToTrack(slug, conditionId, endDate, question);
+  }
 }
 
 module.exports = new TradingBot();
+
 

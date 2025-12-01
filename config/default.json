@@ -2,13 +2,17 @@
   "thresholds": {
     "minEdge": 0.05,
     "maxPositionSize": 100,
-    "cooldownSeconds": 60
+    "cooldownSeconds": 60,
+    "minHoldTimeSeconds": 60,
+    "edgeFlipThreshold": 0.08
   },
   "trading": {
+    "enabled": true,
     "betSize": 1,
     "maxPositionsPerMarket": 3,
     "stopLossThreshold": 0.25,
-    "takeProfitThreshold": 0.25
+    "takeProfitThreshold": 0.25,
+    "maxExposurePercent": 0.25
   },
   "urls": {
     "binanceWs": "wss://stream.binance.com:9443/ws/btcusdt@",

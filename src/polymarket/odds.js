@@ -17,17 +17,41 @@ function extractMidPrice(orderbook) {
     return null;
   }
 
-  if (!Array.isArray(orderbook.bids) || orderbook.bids.length === 0) {
+  const bids = Array.isArray(orderbook.bids) ? orderbook.bids : [];
+  const asks = Array.isArray(orderbook.asks) ? orderbook.asks : [];
+
+  // Handle case where one side is empty (one-sided market)
+  if (bids.length === 0 && asks.length === 0) {
+    return null; // Both empty - invalid
+  }
+
+  const bestBid = bids.length > 0 ? bids[0] : null;
+  const bestAsk = asks.length > 0 ? asks[0] : null;
+
+  // If only one side exists, use that price as indicator (extreme probability)
+  if (!bestBid && bestAsk) {
+    // Only asks exist - everyone wants to sell, no buyers
+    // This suggests very low probability (everyone trying to exit)
+    const askPrice = typeof bestAsk === 'object' ? bestAsk.price : bestAsk;
+    if (typeof askPrice === 'number' && !isNaN(askPrice) && askPrice > 0 && askPrice <= 1) {
+      // Use ask price but adjust downward (no bids = lower probability)
+      return Math.max(0, askPrice * 0.8); // Discount by 20% to account for one-sidedness
+    }
     return null;
   }
 
-  if (!Array.isArray(orderbook.asks) || orderbook.asks.length === 0) {
+  if (bestBid && !bestAsk) {
+    // Only bids exist - everyone wants to buy, no sellers
+    // This suggests very high probability (everyone trying to enter)
+    const bidPrice = typeof bestBid === 'object' ? bestBid.price : bestBid;
+    if (typeof bidPrice === 'number' && !isNaN(bidPrice) && bidPrice > 0 && bidPrice <= 1) {
+      // Use bid price but adjust upward (no asks = higher probability)
+      return Math.min(1, bidPrice * 1.2); // Increase by 20% to account for one-sidedness, capped at 1.0
+    }
     return null;
   }
 
-  const bestBid = orderbook.bids[0];
-  const bestAsk = orderbook.asks[0];
-
+  // Both sides exist - use mid price
   if (!bestBid || !bestAsk) {
     return null;
   }
@@ -77,21 +101,16 @@ function getBestBidAsk(orderbook) {
     return { bid: null, ask: null, bidSize: null, askSize: null };
   }
 
-  if (!Array.isArray(orderbook.bids) || orderbook.bids.length === 0) {
-    return { bid: null, ask: null, bidSize: null, askSize: null };
-  }
+  const bids = Array.isArray(orderbook.bids) ? orderbook.bids : [];
+  const asks = Array.isArray(orderbook.asks) ? orderbook.asks : [];
 
-  if (!Array.isArray(orderbook.asks) || orderbook.asks.length === 0) {
-    return { bid: null, ask: null, bidSize: null, askSize: null };
-  }
+  const bestBid = bids.length > 0 ? bids[0] : null;
+  const bestAsk = asks.length > 0 ? asks[0] : null;
 
-  const bestBid = orderbook.bids[0];
-  const bestAsk = orderbook.asks[0];
-
-  const bidPrice = typeof bestBid === 'object' ? bestBid.price : bestBid;
-  const askPrice = typeof bestAsk === 'object' ? bestAsk.price : bestAsk;
-  const bidSize = typeof bestBid === 'object' ? bestBid.size : null;
-  const askSize = typeof bestAsk === 'object' ? bestAsk.size : null;
+  const bidPrice = bestBid ? (typeof bestBid === 'object' ? bestBid.price : bestBid) : null;
+  const askPrice = bestAsk ? (typeof bestAsk === 'object' ? bestAsk.price : bestAsk) : null;
+  const bidSize = bestBid ? (typeof bestBid === 'object' ? bestBid.size : null) : null;
+  const askSize = bestAsk ? (typeof bestAsk === 'object' ? bestAsk.size : null) : null;
 
   return {
     bid: bidPrice || null,

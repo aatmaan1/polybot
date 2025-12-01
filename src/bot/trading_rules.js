@@ -71,16 +71,27 @@ function hasReachedStopLoss(initialBetValue, currentValue) {
 
 /**
  * Check if position has reached take profit threshold
+ * 
+ * NOTE: Take profit is DISABLED by design.
+ * Profitable positions should be held until market end and redeemed.
+ * This provides maximum profit (100% of position value if correct)
+ * vs selling early at market price.
+ * 
  * @param {number} initialBetValue - Initial bet value in USD
  * @param {number} currentValue - Current position value in USD
- * @returns {boolean} True if take profit threshold reached
+ * @returns {boolean} Always returns false - hold for redemption
  */
 function hasReachedTakeProfit(initialBetValue, currentValue) {
-  const threshold = getTakeProfitThreshold();
-  const profit = currentValue - initialBetValue;
-  const profitPercent = profit / initialBetValue;
+  // DISABLED: Don't auto-exit profitable positions
+  // Instead, hold until market end and redeem for full value
+  // 
+  // Original logic (for reference):
+  // const threshold = getTakeProfitThreshold();
+  // const profit = currentValue - initialBetValue;
+  // const profitPercent = profit / initialBetValue;
+  // return profitPercent >= threshold;
   
-  return profitPercent >= threshold;
+  return false; // Always hold profitable positions
 }
 
 /**

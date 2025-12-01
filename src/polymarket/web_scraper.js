@@ -199,12 +199,24 @@ async function scrapePriceToBeat(marketSlug) {
   try {
     const url = `${POLYMARKET_BASE}/event/${marketSlug}`;
     
-    // Extract timestamp from slug if it's a 15m market
+    // Extract timestamp from slug - handle all timeframe formats
     let ts = null;
-    if (marketSlug.includes('btc-updown-15m-')) {
-      const timestampStr = marketSlug.split('btc-updown-15m-')[1];
-      if (timestampStr) {
-        ts = parseInt(timestampStr);
+    const timeframePatterns = [
+      'btc-updown-15m-',
+      'btc-updown-1h-',
+      'btc-updown-4h-',
+      'bitcoin-up-or-down-15m-',
+      'bitcoin-up-or-down-1h-',
+      'bitcoin-up-or-down-4h-'
+    ];
+    
+    for (const pattern of timeframePatterns) {
+      if (marketSlug.includes(pattern)) {
+        const timestampStr = marketSlug.split(pattern)[1];
+        if (timestampStr) {
+          ts = parseInt(timestampStr);
+          break;
+        }
       }
     }
     
@@ -224,48 +236,112 @@ async function scrapePriceToBeat(marketSlug) {
     if (nextDataScript) {
       try {
         const nextData = JSON.parse(nextDataScript);
-      
-        // Look in queries[5] which has the price data
-        const query5 = nextData.props?.pageProps?.dehydratedState?.queries?.[5];
-        if (query5?.state?.data?.data?.results) {
-          const results = query5.state.data.data.results;
+        
+        // Search all queries for price data (not just queries[5])
+        const queries = nextData.props?.pageProps?.dehydratedState?.queries || [];
+        
+        // First, try to find the market data query with priceToBeat or openPrice
+        for (const query of queries) {
+          const queryKey = query.queryKey;
           
-          if (ts) {
-            const marketStart = new Date(ts * 1000);
-            
-            // First, try to find exact match by startTime
-            for (const result of results) {
-              if (result.openPrice !== undefined && result.startTime) {
-                const resultStart = new Date(result.startTime);
-                const diff = Math.abs(resultStart - marketStart);
-                
-                if (diff < 60 * 1000) { // Within 1 minute
-                  return result.openPrice;
-        }
-      }
-    }
-    
-            // If no exact match, find the result that ends at our market start time
-            // (for markets that haven't started yet, price to beat is the closePrice of previous interval)
-            for (const result of results) {
-              if (result.endTime && result.closePrice !== undefined) {
-                const resultEnd = new Date(result.endTime);
-                const diff = Math.abs(resultEnd - marketStart);
-                
-                if (diff < 60 * 1000) { // Within 1 minute
-                  return result.closePrice;
+          // Check for /api/event/slug endpoint - this contains the priceToBeat
+          if (Array.isArray(queryKey) && queryKey[0] === '/api/event/slug') {
+            const marketData = query.state?.data?.markets?.[0];
+            if (marketData) {
+              // Check for priceToBeat in outcomes (this is the most reliable)
+              if (marketData.outcomes && Array.isArray(marketData.outcomes)) {
+                for (const outcome of marketData.outcomes) {
+                  if (outcome.priceToBeat !== undefined && outcome.priceToBeat !== null) {
+                    console.log(`[WebScraper] Found priceToBeat in outcomes: $${outcome.priceToBeat}`);
+                    return outcome.priceToBeat;
+                  }
                 }
+              }
+              
+              // Check for openPrice in market data
+              if (marketData.openPrice !== undefined && marketData.openPrice !== null) {
+                console.log(`[WebScraper] Found openPrice in market data: $${marketData.openPrice}`);
+                return marketData.openPrice;
               }
             }
           }
+        }
+        
+        // Search all queries for results with openPrice
+        for (const query of queries) {
+          const results = query?.state?.data?.data?.results || query?.state?.data?.results;
           
-          // Fallback: return the most recent openPrice
-          for (let i = results.length - 1; i >= 0; i--) {
-            if (results[i].openPrice !== undefined) {
-              return results[i].openPrice;
+          if (results && Array.isArray(results) && results.length > 0) {
+            if (ts) {
+              const marketStart = new Date(ts * 1000);
+              
+              // First, try to find exact match by startTime
+              for (const result of results) {
+                if (result.openPrice !== undefined && result.startTime) {
+                  const resultStart = new Date(result.startTime);
+                  const diff = Math.abs(resultStart - marketStart);
+                  
+                  if (diff < 60 * 1000) { // Within 1 minute
+                    console.log(`[WebScraper] Found openPrice by startTime match: $${result.openPrice}`);
+                    return result.openPrice;
+                  }
+                }
+              }
+              
+              // If no exact match, find the result that ends at our market start time
+              for (const result of results) {
+                if (result.endTime && result.closePrice !== undefined) {
+                  const resultEnd = new Date(result.endTime);
+                  const diff = Math.abs(resultEnd - marketStart);
+                  
+                  if (diff < 60 * 1000) { // Within 1 minute
+                    console.log(`[WebScraper] Found closePrice by endTime match: $${result.closePrice}`);
+                    return result.closePrice;
+                  }
+                }
+              }
+            }
+            
+            // Fallback: return the most recent openPrice from this result set
+            for (let i = results.length - 1; i >= 0; i--) {
+              if (results[i].openPrice !== undefined) {
+                console.log(`[WebScraper] Found openPrice (fallback, latest): $${results[i].openPrice}`);
+                return results[i].openPrice;
+              }
             }
           }
         }
+        
+        // Final fallback: Search the entire pageProps for priceToBeat
+        const searchForPrice = (obj, path = '', depth = 0) => {
+          if (!obj || typeof obj !== 'object' || depth > 8) return null;
+          
+          // Check for priceToBeat directly (most reliable)
+          if (obj.priceToBeat !== undefined && obj.priceToBeat !== null && typeof obj.priceToBeat === 'number') {
+            console.log(`[WebScraper] Found priceToBeat at ${path}: $${obj.priceToBeat}`);
+            return obj.priceToBeat;
+          }
+          
+          // Check for openPrice if it looks like a BTC price (> $1000)
+          if (obj.openPrice !== undefined && obj.openPrice !== null && typeof obj.openPrice === 'number' && obj.openPrice > 1000) {
+            console.log(`[WebScraper] Found openPrice at ${path}: $${obj.openPrice}`);
+            return obj.openPrice;
+          }
+          
+          // Recursively search
+          for (const key of Object.keys(obj)) {
+            const result = searchForPrice(obj[key], `${path}.${key}`, depth + 1);
+            if (result !== null) return result;
+          }
+          
+          return null;
+        };
+        
+        const deepSearchPrice = searchForPrice(nextData.props?.pageProps, 'pageProps', 0);
+        if (deepSearchPrice !== null) {
+          return deepSearchPrice;
+        }
+        
       } catch (e) {
         console.warn('[WebScraper] Failed to parse __NEXT_DATA__ for price:', e.message);
       }

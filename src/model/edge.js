@@ -8,6 +8,8 @@ const { getMaxPositionsPerMarket } = require('../bot/trading_rules');
 const positionTracker = require('../bot/position_tracker');
 const signalTracker = require('./signal_tracker');
 const orderbookTracker = require('./orderbook_tracker');
+const recommendationTracker = require('./recommendation_tracker');
+const { calculateFairValueOdds, detectMispricing } = require('./fair_value');
 const state = require('../data/state');
 
 // Store recent edge calculations for stability (require confirmation)
@@ -91,6 +93,115 @@ function calculateTimeDecay(timeRemainingMs, marketDurationMs) {
 }
 
 /**
+ * Calculate market certainty score
+ * Combines orderbook certainty, time remaining, and price distance from strike
+ * This is the MOST CRITICAL factor for near-end trading decisions
+ * @param {object} orderbookUp - UP token orderbook
+ * @param {object} orderbookDown - DOWN token orderbook
+ * @param {number} timeRemainingMs - Time remaining in milliseconds
+ * @param {number} marketDurationMs - Total market duration in milliseconds
+ * @param {number} currentPrice - Current BTC price
+ * @param {number} strikePrice - Strike/opening price
+ * @returns {object} Market certainty analysis
+ */
+function calculateMarketCertainty(orderbookUp, orderbookDown, timeRemainingMs, marketDurationMs, currentPrice, strikePrice) {
+  // 1. Orderbook certainty (50% weight)
+  const orderbookCertainty = orderbookTracker.calculateOrderbookCertainty(orderbookUp, orderbookDown);
+  const obCertaintyScore = orderbookCertainty.certainty;
+  const winningDirection = orderbookCertainty.winningDirection;
+
+  // 2. Time certainty (30% weight)
+  // As time runs out, market becomes more certain
+  let timeCertaintyScore = 0;
+  let timeReason = '';
+  if (timeRemainingMs && marketDurationMs) {
+    const timeRemainingPercent = timeRemainingMs / marketDurationMs;
+    const timeRemainingMinutes = timeRemainingMs / (1000 * 60);
+    
+    // Exponential decay: certainty increases as time runs out
+    if (timeRemainingMinutes < 2) {
+      timeCertaintyScore = 0.95; // Very high certainty with < 2 min
+      timeReason = `Less than 2 minutes remaining (${timeRemainingMinutes.toFixed(1)} min)`;
+    } else if (timeRemainingMinutes < 5) {
+      timeCertaintyScore = 0.85; // High certainty with < 5 min
+      timeReason = `Less than 5 minutes remaining (${timeRemainingMinutes.toFixed(1)} min)`;
+    } else if (timeRemainingMinutes < 10) {
+      timeCertaintyScore = 0.7; // Moderate certainty with < 10 min
+      timeReason = `Less than 10 minutes remaining (${timeRemainingMinutes.toFixed(1)} min)`;
+    } else {
+      timeCertaintyScore = 0.3; // Low certainty with > 10 min
+      timeReason = `${timeRemainingMinutes.toFixed(1)} minutes remaining`;
+    }
+    
+    // Exponential weighting: certainty increases faster near end
+    timeCertaintyScore = Math.min(1, timeCertaintyScore * Math.pow(1 - timeRemainingPercent, 0.5));
+  }
+
+  // 3. Price distance certainty (20% weight)
+  // If price is far from strike near end, harder to reverse
+  let priceCertaintyScore = 0;
+  let priceReason = '';
+  if (currentPrice && strikePrice) {
+    const priceDiff = currentPrice - strikePrice;
+    const priceDiffPercent = Math.abs(priceDiff / strikePrice) * 100;
+    
+    // If price is far from strike AND time is short, high certainty
+    if (timeRemainingMs && marketDurationMs) {
+      const timeRemainingPercent = timeRemainingMs / marketDurationMs;
+      
+      if (priceDiffPercent > 1.0 && timeRemainingPercent < 0.1) {
+        // Price > 1% away from strike with < 10% time = very certain
+        priceCertaintyScore = 0.9;
+        priceReason = `Price ${priceDiffPercent.toFixed(2)}% ${priceDiff > 0 ? 'above' : 'below'} strike with < 10% time remaining`;
+      } else if (priceDiffPercent > 0.5 && timeRemainingPercent < 0.2) {
+        // Price > 0.5% away with < 20% time = high certainty
+        priceCertaintyScore = 0.75;
+        priceReason = `Price ${priceDiffPercent.toFixed(2)}% ${priceDiff > 0 ? 'above' : 'below'} strike with < 20% time remaining`;
+      } else {
+        priceCertaintyScore = 0.3; // Low certainty otherwise
+        priceReason = `Price ${priceDiffPercent.toFixed(2)}% ${priceDiff > 0 ? 'above' : 'below'} strike`;
+      }
+    } else {
+      priceCertaintyScore = 0.2; // Low certainty if time unknown
+      priceReason = `Price ${priceDiffPercent.toFixed(2)}% ${priceDiff > 0 ? 'above' : 'below'} strike (time unknown)`;
+    }
+  }
+
+  // Combined certainty (weighted average)
+  const certainty = (
+    obCertaintyScore * 0.5 +      // 50% weight on orderbook
+    timeCertaintyScore * 0.3 +     // 30% weight on time
+    priceCertaintyScore * 0.2      // 20% weight on price distance
+  );
+
+  // Determine final winning direction
+  let finalWinningDirection = winningDirection;
+  if (currentPrice && strikePrice && certainty > 0.8) {
+    const priceDiff = currentPrice - strikePrice;
+    // If price is far from strike and orderbook agrees, use price direction
+    if (Math.abs(priceDiff / strikePrice) > 0.01) {
+      if (priceDiff > 0 && (!winningDirection || winningDirection === 'UP')) {
+        finalWinningDirection = 'UP';
+      } else if (priceDiff < 0 && (!winningDirection || winningDirection === 'DOWN')) {
+        finalWinningDirection = 'DOWN';
+      }
+    }
+  }
+
+  return {
+    certainty: Math.min(1, Math.max(0, certainty)),
+    winningDirection: finalWinningDirection,
+    orderbookCertainty: obCertaintyScore,
+    timeCertainty: timeCertaintyScore,
+    priceCertainty: priceCertaintyScore,
+    orderbookReason: orderbookCertainty.reason,
+    timeReason,
+    priceReason,
+    reason: `Market certainty: ${(certainty * 100).toFixed(0)}% (Orderbook: ${(obCertaintyScore * 100).toFixed(0)}%, Time: ${(timeCertaintyScore * 100).toFixed(0)}%, Price: ${(priceCertaintyScore * 100).toFixed(0)}%)`
+  };
+}
+
+/**
  * Check if current price vs strike price makes sense for the action
  * @param {number} currentPrice - Current BTC price
  * @param {number} strikePrice - Strike/opening price
@@ -139,9 +250,10 @@ function validateActionAgainstPrice(currentPrice, strikePrice, action) {
 }
 
 /**
- * Calculate edge between model prediction and market odds
- * Enhanced with stability, orderbook depth, time decay, and position limits
- * @param {number} pUp - Model's probability of beating strike price
+ * Calculate edge based on FAIR VALUE vs market odds (mispricing detection)
+ * This replaces the old "model vs market" approach with "fair value vs market"
+ * Fair value is calculated from price position, time remaining, volatility, and orderbook state
+ * @param {number} pUp - Model's probability (kept for reference, but not used for edge calculation)
  * @param {number} pmUp - Polymarket's mid-price probability of up
  * @param {object} options - Additional context
  * @param {string} options.marketId - Market condition ID
@@ -151,7 +263,7 @@ function validateActionAgainstPrice(currentPrice, strikePrice, action) {
  * @param {number} options.marketDurationMs - Total market duration
  * @param {object} options.orderbookUp - UP token orderbook
  * @param {object} options.orderbookDown - DOWN token orderbook
- * @returns {object} Edge calculation result
+ * @returns {object} Edge calculation result (now based on mispricing, not model disagreement)
  */
 function calculateEdge(pUp, pmUp, options = {}) {
   if (pmUp === null || pmUp === undefined) {
@@ -174,22 +286,48 @@ function calculateEdge(pUp, pmUp, options = {}) {
     orderbookDown = null
   } = options;
 
-  // Base edge calculation
-  const edgeUp = pUp - pmUp;
-  const edgeDown = (1 - pUp) - (1 - pmUp); // Equivalent to pmUp - pUp
-
-  // Initialize orderbook tracker if market changed
+  // STEP 1: Calculate fair value odds (what odds SHOULD be)
+  // Get orderbook consolidation signal for fair value calculation
+  const timeRemainingPercent = timeRemainingMs && marketDurationMs
+    ? timeRemainingMs / marketDurationMs
+    : 1.0;
+  
+  // Initialize orderbook tracker if needed
   if (marketId && orderbookTracker.marketId !== marketId) {
     orderbookTracker.initialize(marketId);
   }
-
-  // Update orderbook tracker with current orderbooks
+  
+  // Update orderbook tracker
   if (orderbookUp) {
     orderbookTracker.update('UP', orderbookUp);
   }
   if (orderbookDown) {
     orderbookTracker.update('DOWN', orderbookDown);
   }
+  
+  const consolidationSignal = orderbookTracker.getConsolidationSignal(timeRemainingPercent);
+  
+  // Calculate fair value odds
+  const fairValue = calculateFairValueOdds(
+    currentPrice,
+    strikePrice,
+    timeRemainingMs,
+    marketDurationMs,
+    consolidationSignal
+  );
+
+  // STEP 2: Detect mispricing (fair value vs market odds)
+  const minMispricingThreshold = 0.05; // 5% minimum mispricing to trade
+  const mispricing = detectMispricing(pmUp, fairValue.fairValueUp, minMispricingThreshold);
+
+  // STEP 3: Calculate edge based on mispricing (not model disagreement)
+  // Positive mispricingUp = Market undervalues UP → Buy UP
+  // Positive mispricingDown = Market undervalues DOWN → Buy DOWN
+  const edgeUp = mispricing.mispricingUp; // Fair value - Market odds (for UP)
+  const edgeDown = mispricing.mispricingDown; // Fair value - Market odds (for DOWN)
+  
+  // Keep model probability for reference (but don't use for edge)
+  const modelPUp = pUp;
 
   // Calculate orderbook depth scores
   const depthUp = orderbookUp ? calculateOrderbookDepth(orderbookUp) : 0.5; // Default if unknown
@@ -199,14 +337,16 @@ function calculateEdge(pUp, pmUp, options = {}) {
   const timeDecayFactor = timeRemainingMs && marketDurationMs 
     ? calculateTimeDecay(timeRemainingMs, marketDurationMs)
     : 1.0; // Default: full opportunity if time unknown
-
-  // Calculate time remaining as percentage
-  const timeRemainingPercent = timeRemainingMs && marketDurationMs
-    ? timeRemainingMs / marketDurationMs
-    : 1.0;
-
-  // Get orderbook consolidation signal
-  const consolidationSignal = orderbookTracker.getConsolidationSignal(timeRemainingPercent);
+  
+  // Calculate market certainty (MOST CRITICAL for near-end trading)
+  const marketCertainty = calculateMarketCertainty(
+    orderbookUp,
+    orderbookDown,
+    timeRemainingMs,
+    marketDurationMs,
+    currentPrice,
+    strikePrice
+  );
   
   // Calculate market flexibility factor
   // When orderbook is consolidated on one side AND time is short, market becomes less flexible
@@ -345,6 +485,56 @@ function calculateEdge(pUp, pmUp, options = {}) {
     const efficiencyPenalty = 0.3; // 30% penalty - market odds likely accurate
     adjustedEdgeUp *= (1 - efficiencyPenalty);
     adjustedEdgeDown *= (1 - efficiencyPenalty);
+  }
+
+  // CRITICAL: Near-end market certainty penalties (MOST IMPORTANT)
+  // Apply exponential penalties based on time remaining and market certainty
+  if (timeRemainingMs && marketDurationMs && marketCertainty.certainty > 0.8) {
+    const timeRemainingMinutes = timeRemainingMs / (1000 * 60);
+    let penaltyMultiplier = 1.0;
+    let penaltyReason = '';
+    
+    // Calculate penalty multiplier based on time remaining
+    if (timeRemainingMinutes < 2) {
+      penaltyMultiplier = 0.1; // 10x penalty (reduce edge by 90%)
+      penaltyReason = `Less than 2 minutes remaining - 10x penalty applied`;
+    } else if (timeRemainingMinutes < 5) {
+      penaltyMultiplier = 0.2; // 5x penalty (reduce edge by 80%)
+      penaltyReason = `Less than 5 minutes remaining - 5x penalty applied`;
+    } else if (timeRemainingMinutes < 10) {
+      penaltyMultiplier = 0.5; // 2x penalty (reduce edge by 50%)
+      penaltyReason = `Less than 10 minutes remaining - 2x penalty applied`;
+    }
+    
+    // Apply penalty to opposite direction trades
+    if (marketCertainty.winningDirection === 'UP') {
+      // UP is winning - heavily penalize DOWN trades
+      adjustedEdgeDown *= penaltyMultiplier;
+      if (penaltyMultiplier < 1) {
+        penaltyReason += ` | DOWN trades penalized (UP winning with ${(marketCertainty.certainty * 100).toFixed(0)}% certainty)`;
+      }
+    } else if (marketCertainty.winningDirection === 'DOWN') {
+      // DOWN is winning - heavily penalize UP trades
+      adjustedEdgeUp *= penaltyMultiplier;
+      if (penaltyMultiplier < 1) {
+        penaltyReason += ` | UP trades penalized (DOWN winning with ${(marketCertainty.certainty * 100).toFixed(0)}% certainty)`;
+      }
+    }
+    
+    // Store penalty info for reporting
+    marketCertainty.penaltyMultiplier = penaltyMultiplier;
+    marketCertainty.penaltyReason = penaltyReason;
+  }
+  
+  // Complete block if certainty > 0.95 and time < 5%
+  if (marketCertainty.certainty > 0.95 && timeRemainingPercent < 0.05) {
+    if (marketCertainty.winningDirection === 'UP') {
+      adjustedEdgeDown = 0; // Complete block DOWN trades
+    } else if (marketCertainty.winningDirection === 'DOWN') {
+      adjustedEdgeUp = 0; // Complete block UP trades
+    }
+    marketCertainty.blocked = true;
+    marketCertainty.blockReason = `Market certainty ${(marketCertainty.certainty * 100).toFixed(0)}% with < 5% time - ${marketCertainty.winningDirection} trades blocked`;
   }
 
   // Check position limits
@@ -507,12 +697,29 @@ function calculateEdge(pUp, pmUp, options = {}) {
     }
   }
 
-  // Update signal tracker with cumulative position
-  const signalState = signalTracker.update(adjustedEdgeUp, adjustedEdgeDown, timeRemainingMs);
+  // Determine action based on MISPRICING (not signal tracker)
+  // Only trade if mispricing is detected and significant
+  let action = 'NO_TRADE';
+  let reason = '';
   
-  // Use signal tracker's action if position limits allow
-  let action = signalState.action;
-  let reason = signalState.reason;
+  if (mispricing.isMispriced && mispricing.direction) {
+    if (mispricing.direction === 'UP' && adjustedEdgeUp > minMispricingThreshold) {
+      action = 'BUY_UP';
+      reason = mispricing.reason;
+    } else if (mispricing.direction === 'DOWN' && adjustedEdgeDown > minMispricingThreshold) {
+      action = 'BUY_DOWN';
+      reason = mispricing.reason;
+    } else {
+      action = 'NO_TRADE';
+      reason = `Mispricing detected but adjusted edge below threshold: ${mispricing.reason}`;
+    }
+  } else {
+    action = 'NO_TRADE';
+    reason = mispricing.reason || 'No significant mispricing detected';
+  }
+  
+  // Update signal tracker for reference (but don't use for action determination)
+  const signalState = signalTracker.update(adjustedEdgeUp, adjustedEdgeDown, timeRemainingMs);
   
   // CRITICAL CHECK: Near market end with heavily consolidated odds
   // If market odds are 90%+ on one side and we're very close to end (< 5% time), 
@@ -576,7 +783,25 @@ function calculateEdge(pUp, pmUp, options = {}) {
     edgeDown: parseFloat(adjustedEdgeDown.toFixed(4)),
     rawEdgeUp: parseFloat(edgeUp.toFixed(4)),
     rawEdgeDown: parseFloat(edgeDown.toFixed(4)),
-    pUp,
+    // Fair value and mispricing (NEW - core of algorithm)
+    fairValue: {
+      fairValueUp: fairValue.fairValueUp,
+      fairValueDown: fairValue.fairValueDown,
+      reason: fairValue.reason,
+      components: fairValue.components,
+      movementEstimate: fairValue.movementEstimate
+    },
+    mispricing: {
+      isMispriced: mispricing.isMispriced,
+      mispricingUp: mispricing.mispricingUp,
+      mispricingDown: mispricing.mispricingDown,
+      direction: mispricing.direction,
+      reason: mispricing.reason,
+      fairValueUp: mispricing.fairValueUp,
+      marketOddsUp: mispricing.marketOddsUp
+    },
+    // Model probability (kept for reference, not used for edge)
+    pUp: modelPUp,
     pmUp,
     action,
     reason,
@@ -638,17 +863,43 @@ function calculateEdge(pUp, pmUp, options = {}) {
       up: priceValidationUp,
       down: priceValidationDown
     },
+    // Market certainty (MOST CRITICAL for near-end trading)
+    marketCertainty: {
+      certainty: marketCertainty.certainty,
+      winningDirection: marketCertainty.winningDirection,
+      orderbookCertainty: marketCertainty.orderbookCertainty,
+      timeCertainty: marketCertainty.timeCertainty,
+      priceCertainty: marketCertainty.priceCertainty,
+      reason: marketCertainty.reason,
+      orderbookReason: marketCertainty.orderbookReason,
+      timeReason: marketCertainty.timeReason,
+      priceReason: marketCertainty.priceReason,
+      penaltyMultiplier: marketCertainty.penaltyMultiplier || 1.0,
+      penaltyReason: marketCertainty.penaltyReason || '',
+      blocked: marketCertainty.blocked || false,
+      blockReason: marketCertainty.blockReason || ''
+    },
     timestamp: Date.now()
   };
 }
 
 /**
  * Clear edge history (call when switching markets)
+ * @param {string} marketId - Market ID to clear (optional, clears all if not provided)
  */
-function clearEdgeHistory() {
+function clearEdgeHistory(marketId = null) {
   edgeHistory.length = 0;
   signalTracker.reset();
   orderbookTracker.reset();
+  if (marketId) {
+    recommendationTracker.reset(marketId);
+    const recommendationPerformance = require('./recommendation_performance');
+    recommendationPerformance.reset(marketId);
+  } else {
+    recommendationTracker.reset();
+    const recommendationPerformance = require('./recommendation_performance');
+    recommendationPerformance.reset();
+  }
 }
 
 module.exports = {

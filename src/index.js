@@ -101,7 +101,22 @@ class PolyBot {
       }
 
       // 4. Compute edge and signal (MODULE 2)
-      const signal = processEdge(prediction, marketOdds);
+      const timeRemainingMs = this.currentMarket?.endDate 
+        ? new Date(this.currentMarket.endDate).getTime() - Date.now()
+        : null;
+      const marketDurationMs = 15 * 60 * 1000; // 15 minutes default
+      
+      const signal = processEdge(prediction, marketOdds, {
+        marketId: this.currentMarket.id,
+        marketSlug: this.currentMarket.slug || null,
+        marketTimeframe: '15m',
+        currentPrice: prediction.currentPrice,
+        strikePrice: this.currentMarket.strikePrice || null,
+        timeRemainingMs,
+        marketDurationMs,
+        orderbookUp: null, // Would need to fetch orderbook
+        orderbookDown: null
+      });
       logger.edge(signal.edge);
       logger.signal(signal);
 

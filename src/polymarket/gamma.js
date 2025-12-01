@@ -56,62 +56,112 @@ function matchesCurrentInterval(market, currentIntervalStart) {
  */
 async function findBTC15mMarkets() {
   try {
-    // Search for BTC-related markets with multiple attempts
-    let allMarkets = [];
+    // Strategy 1: Find BTC-15m markets by slug pattern (most reliable)
+    // BTC-15m markets use format: btc-updown-15m-{timestamp}
+    const nowUnix = Math.floor(Date.now() / 1000);
+    const fifteenMinutes = 15 * 60;
+    const btc15mMarkets = [];
+    const seenIds = new Set();
     
-    // Try different search strategies
-    const searchParams = [
-      { active: true, limit: 200 },
-      { active: true, limit: 200, offset: 200 },
-      { query: 'BTC', active: true, limit: 100 },
-      { query: 'Bitcoin', active: true, limit: 100 }
-    ];
-    
-    for (const params of searchParams) {
+    // Check current and next few intervals
+    for (let i = 0; i < 8; i++) {
+      const intervalTimestamp = Math.floor(nowUnix / fifteenMinutes) * fifteenMinutes - (i * fifteenMinutes);
+      const slug = `btc-updown-15m-${intervalTimestamp}`;
+      
       try {
-    const response = await axios.get(`${POLYMARKET_API}/markets`, {
-          params,
+        const response = await axios.get(`${POLYMARKET_API}/markets`, {
+          params: { slug: slug },
           timeout: 5000
         });
         
-        if (response.data && Array.isArray(response.data)) {
-          allMarkets = allMarkets.concat(response.data);
+        // Response can be an array or a single object
+        let markets = [];
+        if (Array.isArray(response.data)) {
+          markets = response.data;
+        } else if (response.data && typeof response.data === 'object') {
+          markets = [response.data];
         }
-      } catch (err) {
-        console.warn(`[Gamma] Search attempt failed:`, err.message);
+        
+        if (markets.length > 0) {
+          const market = markets[0];
+          const id = market.conditionId || market.condition_id || market.id;
+          if (id && !seenIds.has(id)) {
+            seenIds.add(id);
+            btc15mMarkets.push(market);
+          }
+        }
+        
+        // Small delay to avoid rate limiting
+        await new Promise(resolve => setTimeout(resolve, 100));
+      } catch (error) {
+        // Market doesn't exist for this timestamp, continue
+        if (error.response && error.response.status !== 404) {
+          console.warn(`[Gamma] Error checking slug ${slug}:`, error.message);
+        }
+      }
+    }
+    
+    // Strategy 2: Fallback to search if slug pattern didn't find markets
+    let allMarkets = [...btc15mMarkets];
+    
+    if (btc15mMarkets.length === 0) {
+      const searchParams = [
+        { active: true, limit: 200 },
+        { query: 'BTC', active: true, limit: 100 }
+      ];
+      
+      for (const params of searchParams) {
+        try {
+          const response = await axios.get(`${POLYMARKET_API}/markets`, {
+            params,
+            timeout: 5000
+          });
+          
+          if (response.data && Array.isArray(response.data)) {
+            allMarkets = allMarkets.concat(response.data);
+          }
+        } catch (err) {
+          console.warn(`[Gamma] Search attempt failed:`, err.message);
+        }
       }
     }
     
     // Remove duplicates by condition_id
     const uniqueMarkets = [];
-    const seenIds = new Set();
     for (const market of allMarkets) {
-      const id = market.condition_id || market.id;
+      const id = market.condition_id || market.conditionId || market.id;
       if (id && !seenIds.has(id)) {
         seenIds.add(id);
         uniqueMarkets.push(market);
       }
     }
     
-    // Filter for BTC-15m markets
-    // Look for markets with "BTC" or "Bitcoin" and "15m" or "15 minute" in title
+    // Filter for BTC-15m markets (if using fallback search)
+    const now = Date.now();
     const btcMarkets = uniqueMarkets.filter(market => {
-      const title = (market.question || market.title || '').toLowerCase();
+      // Must be active
+      if (market.active === false) return false;
+      
+      // Must not be expired
+      const endDate = market.end_date_iso || market.endDate || market.end_date;
+      if (endDate) {
+        const endTime = new Date(endDate).getTime();
+        if (endTime < now) return false; // Expired
+      }
+      
       const slug = (market.slug || '').toLowerCase();
       
-      const isBTC = title.includes('btc') || title.includes('bitcoin') || 
-                    slug.includes('btc') || slug.includes('bitcoin');
+      // Prioritize btc-updown-15m slug pattern
+      if (slug.includes('btc-updown-15m')) {
+        return true;
+      }
       
-      const is15m = title.includes('15m') || title.includes('15 minute') || 
-                     title.includes('15-min') || title.includes('15 min') ||
-                     slug.includes('15m');
+      // Fallback: check for BTC and 15m indicators
+      const title = (market.question || market.title || '').toLowerCase();
+      const isBTC = title.includes('btc') || slug.includes('btc');
+      const is15m = slug.includes('15m') || slug.includes('15-minute');
       
-      // Also check if it's a price prediction market
-      const isPriceMarket = title.includes('above') || title.includes('below') ||
-                           title.includes('>') || title.includes('<') ||
-                           title.includes('higher') || title.includes('lower');
-      
-      return isBTC && (is15m || isPriceMarket) && market.active !== false;
+      return isBTC && is15m;
     });
 
     return btcMarkets.map(mapMarket);
@@ -160,13 +210,57 @@ async function findCurrentBTC15mMarket() {
       currentMarket = sortedMarkets[0] || null;
     }
     
-    // Fallback: return first active market
+    // Fallback: return first active, non-expired market with btc-updown-15m pattern
     if (!currentMarket) {
-      currentMarket = markets.find(m => m.active) || markets[0];
+      const now = Date.now();
+      currentMarket = markets.find(m => {
+        if (!m.active) return false;
+        // Must not be expired
+        const endDate = m.end_date_iso || m.endDate || m.end_date;
+        if (endDate) {
+          const endTime = new Date(endDate).getTime();
+          if (endTime < now) return false;
+        }
+        // Prefer btc-updown-15m markets
+        const slug = (m.slug || '').toLowerCase();
+        return slug.includes('btc-updown-15m');
+      }) || markets.find(m => {
+        // If no btc-updown-15m found, get any active non-expired market
+        if (!m.active) return false;
+        const endDate = m.end_date_iso || m.endDate || m.end_date;
+        if (endDate) {
+          const endTime = new Date(endDate).getTime();
+          return endTime > now;
+        }
+        return true;
+      });
     }
     
     if (currentMarket) {
       console.log(`[Gamma] Found market: ${currentMarket.question} (ID: ${currentMarket.id})`);
+      
+      // Extract token IDs by fetching full market data via slug
+      if (currentMarket.slug) {
+        try {
+          const marketWithTokenIds = await getMarketBySlug(currentMarket.slug);
+          if (marketWithTokenIds) {
+            // Merge token ID data into current market object
+            currentMarket.upTokenId = marketWithTokenIds.upTokenId;
+            currentMarket.downTokenId = marketWithTokenIds.downTokenId;
+            currentMarket.upTokenIndex = marketWithTokenIds.upTokenIndex;
+            currentMarket.downTokenIndex = marketWithTokenIds.downTokenIndex;
+            currentMarket.clobTokenIds = marketWithTokenIds.tokenIds || marketWithTokenIds.clobTokenIds;
+            
+            if (currentMarket.upTokenId && currentMarket.downTokenId) {
+              console.log(`[Gamma] Extracted token IDs - UP: ${currentMarket.upTokenId.substring(0, 20)}..., DOWN: ${currentMarket.downTokenId.substring(0, 20)}...`);
+            } else {
+              console.warn(`[Gamma] Token IDs not found for market: ${currentMarket.slug}`);
+            }
+          }
+        } catch (error) {
+          console.warn(`[Gamma] Failed to extract token IDs: ${error.message}`);
+        }
+      }
     }
     
     return currentMarket || null;

@@ -14,6 +14,7 @@ const state = require('./src/data/state');
 const { extractFeatures } = require('./src/model/features');
 const { predict } = require('./src/model/prediction');
 const { calculateEdge } = require('./src/model/edge');
+const { processEdge } = require('./src/bot/strategy'); // NEW: Use strategy module with performance tracking
 const { findMarketsByTimeframe, getMarketData } = require('./src/polymarket/market_monitor');
 const { getLiveOddsFromTokenIds } = require('./src/polymarket/odds');
 const { scrapePriceToBeat } = require('./src/polymarket/web_scraper');
@@ -22,6 +23,7 @@ const { getMaxPositionsPerMarket, getBetSize, hasReachedStopLoss, hasReachedTake
 const { clearEdgeHistory } = require('./src/model/edge');
 const positionTracker = require('./src/bot/position_tracker');
 const tradingBot = require('./src/bot/trading_bot');
+const { updateConfig } = require('./src/utils/config');
 
 // Colors for console output
 const colors = {
@@ -39,8 +41,43 @@ let currentMarket = null;
 let updateInterval = null;
 let selectedTimeframe = null;
 let isRunning = false;
+let tradingEnabled = false; // Trading mode: true = execute trades, false = analysis only
 let lastTradeTime = 0;
 const TRADE_COOLDOWN_MS = 10000; // 10 seconds between trades
+let recentExecutedTrades = []; // Track recent executed trades for display
+const MAX_RECENT_TRADES = 5; // Show last 5 executed trades
+let lastRedemptionCheck = 0;
+const REDEMPTION_CHECK_INTERVAL_MS = 60000; // Check for redemptions every 60 seconds
+
+/**
+ * Prompt user to enable/disable trading
+ */
+function promptTradingMode() {
+  const rl = readline.createInterface({
+    input: process.stdin,
+    output: process.stdout
+  });
+
+  return new Promise((resolve) => {
+    console.log(`\n${colors.bright}${colors.cyan}═══════════════════════════════════════════════════════════════════════${colors.reset}`);
+    console.log(`${colors.bright}${colors.cyan}  Trading Mode${colors.reset}`);
+    console.log(`${colors.bright}${colors.cyan}═══════════════════════════════════════════════════════════════════════${colors.reset}\n`);
+    console.log('1. Analysis Only (No trades - Paper trading mode)');
+    console.log('2. Analysis + Trading (Execute trades)\n');
+    console.log(`${colors.yellow}⚠️  WARNING: Option 2 will execute real trades with real money!${colors.reset}\n`);
+
+    rl.question('Select mode (1-2): ', (answer) => {
+      rl.close();
+      const enabled = answer === '2';
+      if (enabled) {
+        console.log(`${colors.green}✓ Trading ENABLED - Real trades will be executed${colors.reset}`);
+      } else {
+        console.log(`${colors.yellow}✓ Trading DISABLED - Analysis only mode (Paper trading)${colors.reset}`);
+      }
+      resolve(enabled);
+    });
+  });
+}
 
 /**
  * Prompt user to select timeframe
@@ -616,8 +653,34 @@ async function tradingLoop() {
   try {
     // Check market expiration
     if (isMarketExpired(currentMarket)) {
+      // Market expired - try to redeem any tokens we have
+      if (tradingEnabled && currentMarket?.slug) {
+        console.log(`\n${colors.cyan}🔔 Market expired - checking for tokens to redeem...${colors.reset}`);
+        try {
+          const redemptionResult = await tradingBot.redeemMarket(currentMarket.slug);
+          if (redemptionResult && redemptionResult.status === 'redeemed') {
+            console.log(`${colors.green}✅ Successfully redeemed $${redemptionResult.usdcReceived?.toFixed(2) || '?'} USDC.e${colors.reset}`);
+          } else if (redemptionResult && redemptionResult.status === 'not_settled') {
+            console.log(`${colors.yellow}⏳ Market not yet settled - will retry later${colors.reset}`);
+          } else if (redemptionResult && redemptionResult.status === 'losing_position') {
+            console.log(`${colors.red}❌ Position lost - ${redemptionResult.winningOutcome} won${colors.reset}`);
+          }
+        } catch (err) {
+          console.log(`${colors.yellow}⚠️  Could not check redemption: ${err.message}${colors.reset}`);
+        }
+      }
       await switchToNextMarket();
       return;
+    }
+    
+    // Periodic check for redemptions from other tracked markets (every 60 seconds)
+    const now = Date.now();
+    if (tradingEnabled && now - lastRedemptionCheck > REDEMPTION_CHECK_INTERVAL_MS) {
+      lastRedemptionCheck = now;
+      // Check silently in background - don't block the main loop
+      tradingBot.checkAndRedeemExpiredMarkets().catch(err => {
+        // Silent error - don't spam console
+      });
     }
     
     // Update market odds
@@ -672,8 +735,11 @@ async function tradingLoop() {
     const orderbookUp = currentMarket?.orderbooks?.up || null;
     const orderbookDown = currentMarket?.orderbooks?.down || null;
     
-    const edge = calculateEdge(pUp, pmUp, {
+    // Use new strategy module with performance tracking
+    const signal = processEdge(prediction, pmUp, {
       marketId,
+      marketSlug: currentMarket?.slug || null,
+      marketTimeframe: selectedTimeframe || null,
       currentPrice,
       strikePrice,
       timeRemainingMs,
@@ -682,23 +748,76 @@ async function tradingLoop() {
       orderbookDown
     });
     
+    const edge = signal.edge; // Get edge from signal (contains all edge calculation data)
+    
     // Get current positions
     const positions = positionTracker.getAllPositions(marketId);
     
-    // 1. FIRST: Check for exit opportunities (HIGH priority)
-    const exitRecommendations = evaluateExitOpportunities(positions, edge, currentMarket);
-    if (exitRecommendations.length > 0) {
-      await executeExits(exitRecommendations, currentMarket);
+    // 1. FIRST: Handle existing recommendations (HOLD/EXIT)
+    // Process exits from existing recommendations (only if trading enabled)
+    if (tradingEnabled) {
+      for (const eval of signal.existingRecommendations) {
+        if (eval.shouldExit && eval.action === 'EXIT') {
+          // Execute exit
+          const pos = positions[eval.recommendation.direction.toLowerCase()] || [];
+          if (pos.length > 0) {
+            // Find matching position and exit
+            const matchingPos = pos.find(p => p.signal?.action === eval.recommendation.direction);
+            if (matchingPos) {
+              await tradingBot.closePosition(marketId, eval.recommendation.direction, matchingPos.id, currentMarket);
+            }
+          }
+        }
+      }
+      
+      // 2. THEN: Check for new entry opportunities (only if trading enabled)
+      if (signal.newRecommendations.length > 0) {
+        for (const newRec of signal.newRecommendations) {
+          if (edge.action === 'BUY_UP' || edge.action === 'BUY_DOWN') {
+            const tradeResult = await tradingBot.executeTrade({
+              action: edge.action,
+              edge: edge.edgeUp || edge.edgeDown,
+              reason: edge.reason
+            }, currentMarket);
+            
+            // Track executed trades
+            if (tradeResult && tradeResult.success) {
+              // Only track if we have an order ID (otherwise order may not have been placed)
+              if (tradeResult.orderId) {
+                recentExecutedTrades.unshift({
+                  timestamp: Date.now(),
+                  direction: tradeResult.position.direction,
+                  orderId: tradeResult.orderId,
+                  txHash: tradeResult.txHash,
+                  entryPrice: tradeResult.position.entryPrice,
+                  positionSize: tradeResult.position.positionSize,
+                  betSizeUSD: tradeResult.position.betSizeUSD,
+                  polymarketLink: tradeResult.polymarketLink,
+                  polygonExplorerLink: tradeResult.polygonExplorerLink,
+                  marketSlug: currentMarket?.slug
+                });
+              } else {
+                console.log(`\n${colors.red}⚠️  WARNING: Trade executed but no Order ID found. Order may not have been placed on-chain.${colors.reset}`);
+                console.log(`${colors.red}   Please check your PolyMarket account to verify.${colors.reset}\n`);
+              }
+              
+              // Keep only recent trades
+              if (recentExecutedTrades.length > MAX_RECENT_TRADES) {
+                recentExecutedTrades.pop();
+              }
+            }
+          }
+        }
+      }
+    } else {
+      // Trading disabled - just log what would have been traded
+      if (signal.newRecommendations.length > 0) {
+        console.log(`${colors.yellow}[ANALYSIS MODE] Would have executed ${signal.newRecommendations.length} trade(s)${colors.reset}`);
+      }
     }
     
-    // 2. THEN: Check for entry opportunities (if no exits were just executed)
-    // This prevents entering immediately after exiting
-    if (exitRecommendations.length === 0) {
-      await executeEntry(edge, currentMarket);
-    }
-    
-    // Display status
-    displayStatus(edge, positions, exitRecommendations);
+    // Display status with performance tracking
+    displayStatus(edge, positions, signal.existingRecommendations, signal);
     
   } catch (error) {
     console.error(`${colors.red}Error in trading loop:${colors.reset}`, error.message);
@@ -708,7 +827,7 @@ async function tradingLoop() {
 /**
  * Display current status
  */
-function displayStatus(edge, positions, exitRecommendations) {
+function displayStatus(edge, positions, exitRecommendations, signal = null) {
   console.clear();
   
   const currentPrice = state.getCurrentPrice();
@@ -791,7 +910,24 @@ function displayStatus(edge, positions, exitRecommendations) {
           pnlColor = pnl >= 0 ? colors.green : colors.red;
         }
         
-        console.log(`${colors.bright}${colors.cyan}║${colors.reset}  ${idx + 1}. ${colors.green}UP${colors.reset} | Entry: ${pos.entryPrice.toFixed(4)} | PnL: ${pnlColor}${pnlStr}${colors.reset}  ${colors.bright}${colors.cyan}║${colors.reset}`);
+        const orderIdDisplay = pos.orderId ? ` | Order: ${pos.orderId.substring(0, 8)}...` : '';
+        const txHashDisplay = pos.txHash ? ` | TX: ${pos.txHash.substring(0, 10)}...` : '';
+        
+        console.log(`${colors.bright}${colors.cyan}║${colors.reset}  ${idx + 1}. ${colors.green}UP${colors.reset} | Entry: ${pos.entryPrice.toFixed(4)} | PnL: ${pnlColor}${pnlStr}${colors.reset}${orderIdDisplay}${txHashDisplay}  ${colors.bright}${colors.cyan}║${colors.reset}`);
+        
+        // Show transaction links if available
+        if (pos.polygonExplorerLink || pos.polymarketLink) {
+          const links = [];
+          if (pos.polymarketLink) links.push(`PolyMarket: ${pos.polymarketLink}`);
+          if (pos.polygonExplorerLink) links.push(`Explorer: ${pos.polygonExplorerLink}`);
+          if (links.length > 0) {
+            links.forEach(link => {
+              const linkText = link.length > 70 ? link.substring(0, 67) + '...' : link;
+              const padding = ' '.repeat(Math.max(0, 70 - linkText.length));
+              console.log(`${colors.bright}${colors.cyan}║${colors.reset}     ${colors.cyan}🔗 ${linkText}${padding}${colors.reset}${colors.bright}${colors.cyan}║${colors.reset}`);
+            });
+          }
+        }
       });
     }
     
@@ -810,7 +946,24 @@ function displayStatus(edge, positions, exitRecommendations) {
           pnlColor = pnl >= 0 ? colors.green : colors.red;
         }
         
-        console.log(`${colors.bright}${colors.cyan}║${colors.reset}  ${idx + 1}. ${colors.red}DOWN${colors.reset} | Entry: ${pos.entryPrice.toFixed(4)} | PnL: ${pnlColor}${pnlStr}${colors.reset}  ${colors.bright}${colors.cyan}║${colors.reset}`);
+        const orderIdDisplay = pos.orderId ? ` | Order: ${pos.orderId.substring(0, 8)}...` : '';
+        const txHashDisplay = pos.txHash ? ` | TX: ${pos.txHash.substring(0, 10)}...` : '';
+        
+        console.log(`${colors.bright}${colors.cyan}║${colors.reset}  ${idx + 1}. ${colors.red}DOWN${colors.reset} | Entry: ${pos.entryPrice.toFixed(4)} | PnL: ${pnlColor}${pnlStr}${colors.reset}${orderIdDisplay}${txHashDisplay}  ${colors.bright}${colors.cyan}║${colors.reset}`);
+        
+        // Show transaction links if available
+        if (pos.polygonExplorerLink || pos.polymarketLink) {
+          const links = [];
+          if (pos.polymarketLink) links.push(`PolyMarket: ${pos.polymarketLink}`);
+          if (pos.polygonExplorerLink) links.push(`Explorer: ${pos.polygonExplorerLink}`);
+          if (links.length > 0) {
+            links.forEach(link => {
+              const linkText = link.length > 70 ? link.substring(0, 67) + '...' : link;
+              const padding = ' '.repeat(Math.max(0, 70 - linkText.length));
+              console.log(`${colors.bright}${colors.cyan}║${colors.reset}     ${colors.cyan}🔗 ${linkText}${padding}${colors.reset}${colors.bright}${colors.cyan}║${colors.reset}`);
+            });
+          }
+        }
       });
     }
     
@@ -858,6 +1011,52 @@ function displayStatus(edge, positions, exitRecommendations) {
   
   console.log(`${colors.bright}${colors.cyan}╚═══════════════════════════════════════════════════════════════════════╝${colors.reset}\n`);
   
+  // Recent Executed Trades Section
+  if (recentExecutedTrades.length > 0) {
+    console.log(`${colors.bright}${colors.green}═══════════════════════════════════════════════════════════════════════${colors.reset}`);
+    console.log(`${colors.bright}${colors.green}  ✅ RECENTLY EXECUTED TRADES${colors.reset}`);
+    console.log(`${colors.bright}${colors.green}═══════════════════════════════════════════════════════════════════════${colors.reset}`);
+    
+    recentExecutedTrades.forEach((trade, idx) => {
+      const timeAgo = Math.floor((Date.now() - trade.timestamp) / 1000);
+      const timeAgoStr = timeAgo < 60 ? `${timeAgo}s ago` : `${Math.floor(timeAgo / 60)}m ${timeAgo % 60}s ago`;
+      const directionColor = trade.direction === 'UP' ? colors.green : colors.red;
+      
+      console.log(`\n${colors.bright}${idx + 1}. ${directionColor}${trade.direction}${colors.reset} Trade ${colors.cyan}(${timeAgoStr})${colors.reset}`);
+      console.log(`   Order ID: ${colors.cyan}${trade.orderId}${colors.reset}`);
+      if (trade.txHash) {
+        console.log(`   TX Hash: ${colors.cyan}${trade.txHash}${colors.reset}`);
+      }
+      console.log(`   Entry: ${(trade.entryPrice * 100).toFixed(2)}% | Size: ${trade.positionSize.toFixed(6)} | Bet: $${trade.betSizeUSD.toFixed(2)}`);
+      
+      if (trade.polymarketLink) {
+        console.log(`   ${colors.cyan}🔗 PolyMarket:${colors.reset} ${trade.polymarketLink}`);
+      }
+      if (trade.polygonExplorerLink) {
+        console.log(`   ${colors.cyan}🔗 Polygon Explorer:${colors.reset} ${trade.polygonExplorerLink}`);
+      }
+    });
+    
+    console.log(`${colors.bright}${colors.green}═══════════════════════════════════════════════════════════════════════${colors.reset}\n`);
+  }
+  
+  // Performance Tracking (NEW)
+  if (signal && signal.text) {
+    console.log(`${colors.bright}${colors.magenta}═══════════════════════════════════════════════════════════════════════${colors.reset}`);
+    console.log(`${colors.bright}${colors.magenta}  RECOMMENDATIONS & PERFORMANCE TRACKING${colors.reset}`);
+    console.log(`${colors.bright}${colors.magenta}═══════════════════════════════════════════════════════════════════════${colors.reset}`);
+    
+    // Display the human-readable text from strategy module
+    const lines = signal.text.split('\n');
+    lines.forEach(line => {
+      if (line.trim()) {
+        console.log(`${colors.cyan}${line}${colors.reset}`);
+      }
+    });
+    
+    console.log(`${colors.bright}${colors.magenta}═══════════════════════════════════════════════════════════════════════${colors.reset}\n`);
+  }
+  
   // Market URL
   if (currentMarket && currentMarket.slug) {
     const marketUrl = `https://polymarket.com/event/${currentMarket.slug}`;
@@ -889,18 +1088,27 @@ async function runTestBot() {
     console.log(`${colors.green}✓ Module 1 initialized${colors.reset}\n`);
 
     // Step 3: Connect WebSocket
-    console.log(`${colors.yellow}[3/5] Connecting to Binance WebSocket...${colors.reset}`);
+    console.log(`${colors.yellow}[3/6] Connecting to Binance WebSocket...${colors.reset}`);
     binanceWS.connect();
     await new Promise(resolve => setTimeout(resolve, 3000));
     console.log(`${colors.green}✓ WebSocket connected${colors.reset}\n`);
 
-    // Step 4: Select timeframe
-    console.log(`${colors.yellow}[4/5] Selecting market timeframe...${colors.reset}`);
+    // Step 4: Select trading mode
+    console.log(`${colors.yellow}[4/6] Selecting trading mode...${colors.reset}`);
+    tradingEnabled = await promptTradingMode();
+    
+    // Update config with trading mode (for trading_bot.js to check)
+    updateConfig('trading.enabled', tradingEnabled);
+    
+    console.log(`${colors.green}✓ Trading mode: ${tradingEnabled ? 'ENABLED' : 'DISABLED (Analysis Only)'}${colors.reset}\n`);
+
+    // Step 5: Select timeframe
+    console.log(`${colors.yellow}[5/6] Selecting market timeframe...${colors.reset}`);
     selectedTimeframe = await promptTimeframe();
     console.log(`${colors.green}✓ Selected timeframe: ${selectedTimeframe}${colors.reset}\n`);
 
-    // Step 5: Find market
-    console.log(`${colors.yellow}[5/5] Finding latest ${selectedTimeframe} market...${colors.reset}`);
+    // Step 6: Find market
+    console.log(`${colors.yellow}[6/6] Finding latest ${selectedTimeframe} market...${colors.reset}`);
     currentMarket = await findLatestMarketForTimeframe(selectedTimeframe);
     
     if (!currentMarket) {
@@ -918,9 +1126,17 @@ async function runTestBot() {
     console.log(`  Stop Loss: ${(rules.stopLossThreshold * 100).toFixed(0)}%`);
     console.log(`  Take Profit: ${(rules.takeProfitThreshold * 100).toFixed(0)}%\n`);
 
+    // Display trading mode
+    console.log(`${colors.bright}${colors.cyan}Trading Mode:${colors.reset}`);
+    if (tradingEnabled) {
+      console.log(`  ${colors.red}${colors.bright}⚠️  TRADING ENABLED - Real trades will be executed!${colors.reset}`);
+    } else {
+      console.log(`  ${colors.yellow}📊 ANALYSIS ONLY - No trades will be executed (Paper trading mode)${colors.reset}`);
+    }
+    console.log(`  All recommendations will be logged for analysis\n`);
+
     // Start trading loop
-    console.log(`${colors.bright}${colors.green}Starting automated trading loop...${colors.reset}\n`);
-    console.log(`${colors.yellow}⚠️  Bot will automatically execute trades based on analysis${colors.reset}\n`);
+    console.log(`${colors.bright}${colors.green}Starting automated ${tradingEnabled ? 'trading' : 'analysis'} loop...${colors.reset}\n`);
     
     isRunning = true;
     
@@ -992,4 +1208,5 @@ if (require.main === module) {
 }
 
 module.exports = { runTestBot };
+
 

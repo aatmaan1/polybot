@@ -57,9 +57,51 @@ function getInterval(key) {
   return cfg.intervals?.[key];
 }
 
+function getTrading(key) {
+  const cfg = loadConfig();
+  return cfg.trading?.[key];
+}
+
+function isTradingEnabled() {
+  const cfg = loadConfig();
+  return cfg.trading?.enabled === true;
+}
+
 function getSecret(key) {
+  // First check environment variables (from .env or secrets.env)
+  const envKey = key.toUpperCase();
+  if (process.env[envKey]) {
+    return process.env[envKey];
+  }
+  
+  // Handle CLOB credentials with different naming conventions
+  if (key.toLowerCase() === 'clob_api_key' || key.toLowerCase() === 'clobapikey') {
+    return process.env.CLOB_API_KEY || null;
+  }
+  if (key.toLowerCase() === 'clob_secret' || key.toLowerCase() === 'clobsecret') {
+    return process.env.CLOB_SECRET || null;
+  }
+  if (key.toLowerCase() === 'clob_pass_phrase' || key.toLowerCase() === 'clobpassphrase' || key.toLowerCase() === 'clob_passphrase') {
+    return process.env.CLOB_PASS_PHRASE || process.env.CLOB_PASSPHRASE || null;
+  }
+  
+  // Fallback to config secrets
   const cfg = loadConfig();
   return cfg.secrets?.[key];
+}
+
+// Allow runtime update of config (for test_run_bot.js)
+// This updates the cached config object
+function updateConfig(key, value) {
+  const cfg = loadConfig(); // Get cached config
+  const keys = key.split('.');
+  let obj = cfg;
+  for (let i = 0; i < keys.length - 1; i++) {
+    if (!obj[keys[i]]) obj[keys[i]] = {};
+    obj = obj[keys[i]];
+  }
+  obj[keys[keys.length - 1]] = value;
+  // Config is cached, so updates persist
 }
 
 module.exports = {
@@ -67,6 +109,9 @@ module.exports = {
   getThreshold,
   getUrl,
   getInterval,
-  getSecret
+  getTrading,
+  isTradingEnabled,
+  getSecret,
+  updateConfig
 };
 
