@@ -185,6 +185,21 @@
   cursor: default;
 }
 
+.dashboard-section button,
+.dashboard-section input,
+.dashboard-section select,
+.dashboard-section a {
+  pointer-events: auto !important;
+  cursor: pointer !important;
+  z-index: 10;
+  position: relative;
+}
+
+.dashboard-section h2 {
+  cursor: move;
+  pointer-events: auto;
+}
+
 .app-loading {
   display: flex;
   flex-direction: column;

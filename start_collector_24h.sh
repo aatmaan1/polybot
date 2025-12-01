@@ -25,3 +25,4 @@ caffeinate -d -i -m -s -u -w $$
 # Start collector (this will run until caffeinate is stopped)
 node collect_market_data.js
 
+

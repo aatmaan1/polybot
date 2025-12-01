@@ -1,7 +1,10 @@
 import React from 'react';
 import './Portfolio.css';
 
-function Portfolio({ walletStatus }) {
+function Portfolio({ walletStatus, isRunning, dataStaleAt }) {
+  const isStale = !isRunning && dataStaleAt;
+  const staleAge = isStale ? Math.floor((Date.now() - dataStaleAt) / 1000) : 0;
+
   if (!walletStatus) {
     return (
       <div className="portfolio">
@@ -22,8 +25,21 @@ function Portfolio({ walletStatus }) {
                         walletStatus.exposurePercent >= 20 ? 'medium' : 'low';
 
   return (
-    <div className="portfolio">
-      <h2>💰 Portfolio</h2>
+    <div className={`portfolio ${isStale ? 'data-stale' : ''}`}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
+        <h2>💰 Portfolio</h2>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          {isRunning ? (
+            <span className="status-dot live" title="Bot is running - Data is live">
+              <span className="dot"></span> Live
+            </span>
+          ) : isStale ? (
+            <span className="status-dot stopped" title={`Bot is stopped - Data is ${staleAge}s old`}>
+              <span className="dot"></span> Stopped
+            </span>
+          ) : null}
+        </div>
+      </div>
       
       <div className="portfolio-hero">
         <div className="hero-main">

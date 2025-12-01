@@ -1,16 +1,41 @@
 import React from 'react';
 import './TradingSignal.css';
 
-function TradingSignal({ prediction, edge, signal }) {
+function TradingSignal({ prediction, edge, signal, isLoading, hasMarket, isRunning, dataStaleAt }) {
+  if (isLoading && hasMarket) {
+    return (
+      <div className="trading-signal">
+        <h2>📈 Trading Signal</h2>
+        <div className="signal-empty">
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', justifyContent: 'center' }}>
+            <div className="loading-spinner-small"></div>
+            <p>Calculating signals...</p>
+          </div>
+        </div>
+      </div>
+    );
+  }
+  
   if (!prediction || !edge) {
     return (
       <div className="trading-signal">
         <h2>📈 Trading Signal</h2>
         <div className="signal-empty">
-          <p>Start the bot to see trading signals</p>
-          <p style={{ fontSize: '11px', color: '#999', marginTop: '8px' }}>
-            Predictions, edge calculations, and trade recommendations will appear here
-          </p>
+          {hasMarket ? (
+            <>
+              <p>Waiting for signal data...</p>
+              <p style={{ fontSize: '11px', color: '#999', marginTop: '8px' }}>
+                Predictions will appear once the bot analyzes the market
+              </p>
+            </>
+          ) : (
+            <>
+              <p>Start the bot to see trading signals</p>
+              <p style={{ fontSize: '11px', color: '#999', marginTop: '8px' }}>
+                Predictions, edge calculations, and trade recommendations will appear here
+              </p>
+            </>
+          )}
         </div>
       </div>
     );
@@ -36,9 +61,26 @@ function TradingSignal({ prediction, edge, signal }) {
   const edgeUpPercent = (edgeUp * 100).toFixed(1);
   const edgeDownPercent = (edgeDown * 100).toFixed(1);
 
+  // Check if data is stale (bot stopped)
+  const isStale = !isRunning && dataStaleAt;
+  const staleAge = isStale ? Math.floor((Date.now() - dataStaleAt) / 1000) : 0;
+
   return (
-    <div className="trading-signal">
-      <h2>📈 Trading Signal</h2>
+    <div className={`trading-signal ${isStale ? 'data-stale' : ''}`}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
+        <h2>📈 Trading Signal</h2>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          {isRunning ? (
+            <span className="status-dot live" title="Bot is running - Data is live">
+              <span className="dot"></span> Live
+            </span>
+          ) : isStale ? (
+            <span className="status-dot stopped" title={`Bot is stopped - Data is ${staleAge}s old`}>
+              <span className="dot"></span> Stopped
+            </span>
+          ) : null}
+        </div>
+      </div>
       
       <div className="signal-action">
         <div className={`action-badge ${actionColor}`}>

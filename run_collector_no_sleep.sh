@@ -19,3 +19,4 @@ caffeinate -d -i -m -s -u node collect_market_data.js
 
 # When script exits, caffeinate will also stop (sleep re-enabled)
 
+

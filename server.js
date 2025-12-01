@@ -25,6 +25,14 @@ const { getMarketBySlug } = require('./src/polymarket/gamma');
 const polybotTrader = require('./src/bot/polybot-trader');
 const { ethers } = require('ethers');
 
+// Import shared bot core logic (ensures changes to npm run live automatically reflect here)
+const { 
+  tradingLoop: coreTradingLoop, 
+  initializeBot: coreInitializeBot,
+  isMarketExpired: coreIsMarketExpired,
+  switchToNextMarket: coreSwitchToNextMarket
+} = require('./src/bot/live-bot-core');
+
 const USDC_E_CONTRACT = '0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174';
 const ERC20_ABI = ['function balanceOf(address) view returns (uint256)'];
 
@@ -32,7 +40,42 @@ const app = express();
 const server = http.createServer(app);
 const wss = new WebSocket.Server({ server });
 
-app.use(cors());
+// CORS configuration - allow Vercel and localhost in production
+const corsOptions = {
+  origin: function (origin, callback) {
+    // Allow requests with no origin (like mobile apps or curl requests)
+    if (!origin) return callback(null, true);
+    
+    // In development, allow all origins
+    if (process.env.NODE_ENV !== 'production') {
+      return callback(null, true);
+    }
+    
+    // In production, allow specific origins
+    const allowedOrigins = [
+      /^https:\/\/.*\.vercel\.app$/,
+      process.env.FRONTEND_URL,
+      'http://localhost:3000',
+      'http://localhost:3001'
+    ].filter(Boolean);
+    
+    const isAllowed = allowedOrigins.some(allowed => {
+      if (typeof allowed === 'string') {
+        return origin === allowed;
+      }
+      return allowed.test(origin);
+    });
+    
+    if (isAllowed) {
+      callback(null, true);
+    } else {
+      callback(new Error('Not allowed by CORS'));
+    }
+  },
+  credentials: true
+};
+
+app.use(cors(corsOptions));
 app.use(express.json());
 
 // Serve static files from frontend build (only if it exists)
@@ -76,8 +119,25 @@ wss.on('connection', (ws) => {
   clients.add(ws);
   console.log('Client connected. Total clients:', clients.size);
   
-  // Send current state immediately
-  ws.send(JSON.stringify({ type: 'state', data: botState }));
+  // Send current state immediately (use clean state to avoid circular references)
+  const cleanState = {
+    isRunning: botState.isRunning,
+    currentMarket: botState.currentMarket,
+    selectedTimeframe: botState.selectedTimeframe,
+    tradingEnabled: botState.tradingEnabled,
+    lastUpdate: botState.lastUpdate,
+    recentTrades: botState.recentTrades ? [...botState.recentTrades] : [],
+    sessionStartTime: botState.sessionStartTime,
+    startingPortfolioValue: botState.startingPortfolioValue,
+    startingUSDCBalance: botState.startingUSDCBalance,
+    startingTokenValue: botState.startingTokenValue,
+    walletStatus: botState.walletStatus,
+    currentPrice: botState.currentPrice,
+    prediction: botState.currentPrediction,
+    signal: botState.currentSignal,
+    edge: botState.currentEdge
+  };
+  ws.send(JSON.stringify({ type: 'state', data: cleanState }));
   
   ws.on('close', () => {
     clients.delete(ws);
@@ -161,26 +221,44 @@ async function updateMarketOdds() {
     const marketData = await getMarketData(botState.currentMarket);
     if (!marketData) return;
 
-    let openingPrice = botState.currentMarket?.openingPrice?.openPrice || null;
-    let strikePrice = botState.currentMarket?.strikePrice || marketData.strikePrice;
-    const slug = marketData.slug || botState.currentMarket.slug;
+    // PRESERVE the correctly scraped opening price - don't let getMarketData overwrite it
+    // Check if we already have a scraped opening price (from market switch or initialization)
+    const hasScrapedOpeningPrice = botState.currentMarket?.openingPrice?.openPrice && 
+                                   botState.currentMarket?.openingPrice?.method === 'web_scraping';
     
-    if (!openingPrice && slug) {
-      const isBTCMarket = slug.includes('btc-updown-15m-') || 
-                          slug.includes('btc-updown-1h-') ||
-                          slug.includes('btc-updown-4h-') ||
-                          slug.includes('bitcoin-up-or-down');
+    let openingPrice = null;
+    let strikePrice = null;
+    
+    // If we have a scraped opening price, ALWAYS preserve it
+    if (hasScrapedOpeningPrice) {
+      openingPrice = botState.currentMarket.openingPrice.openPrice;
+      strikePrice = openingPrice;
+    } else {
+      // Only try to scrape if we don't have one already
+      const slug = marketData.slug || botState.currentMarket.slug;
       
-      if (isBTCMarket) {
-        try {
-          const webScrapedPrice = await scrapePriceToBeat(slug);
-          if (webScrapedPrice) {
-            openingPrice = webScrapedPrice;
-            strikePrice = webScrapedPrice;
+      if (slug) {
+        const isBTCMarket = slug.includes('btc-updown-15m-') || 
+                            slug.includes('btc-updown-1h-') ||
+                            slug.includes('btc-updown-4h-') ||
+                            slug.includes('bitcoin-up-or-down');
+        
+        if (isBTCMarket) {
+          try {
+            const webScrapedPrice = await scrapePriceToBeat(slug);
+            if (webScrapedPrice) {
+              openingPrice = webScrapedPrice;
+              strikePrice = webScrapedPrice;
+            }
+          } catch (error) {
+            // Silently fail
           }
-        } catch (error) {
-          // Silently fail
         }
+      }
+      
+      // Fallback to existing strikePrice or marketData, but only if we don't have scraped price
+      if (!openingPrice) {
+        strikePrice = botState.currentMarket?.strikePrice || marketData.strikePrice;
       }
     }
 
@@ -204,6 +282,7 @@ async function updateMarketOdds() {
     const oddsUp = freshOdds?.odds?.up ?? marketData.odds?.up ?? botState.currentMarket.oddsUp;
     const oddsDown = freshOdds?.odds?.down ?? marketData.odds?.down ?? botState.currentMarket.oddsDown;
     
+    // Update odds if available
     if (oddsUp !== null && oddsUp !== undefined) {
       botState.currentMarket.oddsUp = oddsUp;
       botState.currentMarket.pmUp = oddsUp;
@@ -212,16 +291,22 @@ async function updateMarketOdds() {
       botState.currentMarket.bestBidAskDown = freshOdds?.bestBidAsk?.down ?? marketData.bestBidAsk?.down ?? botState.currentMarket.bestBidAskDown;
       botState.currentMarket.orderbooks = freshOdds?.orderbooks ?? marketData.orderbooks ?? botState.currentMarket.orderbooks;
       botState.currentMarket.endDate = marketData.endDate || botState.currentMarket.endDate;
-      
-      if (openingPrice) {
-        botState.currentMarket.openingPrice = {
-          openPrice: openingPrice,
-          openTime: new Date(marketData.startDate || botState.currentMarket.startDate),
-          source: 'Chainlink (scraped from Polymarket)',
-          method: 'web_scraping'
-        };
-        botState.currentMarket.strikePrice = openingPrice;
-      }
+    }
+    
+    // ALWAYS preserve/update opening price if we have it (independent of odds availability)
+    if (openingPrice) {
+      botState.currentMarket.openingPrice = {
+        openPrice: openingPrice,
+        openTime: botState.currentMarket?.openingPrice?.openTime || new Date(marketData.startDate || botState.currentMarket.startDate || Date.now()),
+        source: 'Chainlink (scraped from Polymarket)',
+        method: 'web_scraping'
+      };
+      botState.currentMarket.strikePrice = openingPrice;
+    } else if (hasScrapedOpeningPrice) {
+      // Even if openingPrice variable is null, preserve the existing scraped one
+      // This shouldn't happen, but just in case
+      strikePrice = botState.currentMarket.openingPrice.openPrice;
+      botState.currentMarket.strikePrice = strikePrice;
     }
   } catch (error) {
     // Silently fail
@@ -229,159 +314,73 @@ async function updateMarketOdds() {
 }
 
 /**
- * Check if market has expired (like polybot-live.js line 251-257)
+ * Execute trade - wrapper for core module
  */
-function isMarketExpired(market) {
-  if (!market || !market.endDate) {
-    return false;
+async function executeTrade(edge, botState) {
+  const MIN_EDGE_THRESHOLD = 0.05;
+  const edgeValue = edge.action === 'BUY_UP' ? edge.edgeUp : edge.edgeDown;
+  
+  if (edgeValue < MIN_EDGE_THRESHOLD) return null;
+  
+  const direction = edge.action === 'BUY_UP' ? 'UP' : 'DOWN';
+  
+  try {
+    const result = await polybotTrader.executeSignal(direction, 'BUY', 5);
+    
+    if (result?.success && result.filled) {
+      const actualUSDValue = result.size * result.price;
+      
+      const trade = {
+        timestamp: Date.now(),
+        direction,
+        action: 'BUY',
+        size: result.size,
+        price: result.price,
+        usdValue: actualUSDValue,
+        orderId: result.orderId,
+        edge: edgeValue,
+        reason: edge.reason,
+        status: 'FILLED',
+        verified: true
+      };
+      
+      botState.recentTrades = botState.recentTrades || [];
+      botState.recentTrades.unshift(trade);
+      if (botState.recentTrades.length > 10) {
+        botState.recentTrades.pop();
+      }
+      
+      console.log(`[Server] ✅ Trade FILLED: ${direction} ${result.size?.toFixed(2)} @ $${result.price?.toFixed(4)} ($${actualUSDValue.toFixed(2)})`);
+      return result;
+    }
+  } catch (error) {
+    console.error(`[Server] Trade failed: ${error.message}`);
   }
-  const endTime = new Date(market.endDate).getTime();
-  return endTime <= Date.now();
+  
+  return null;
 }
 
 /**
- * Main trading loop - replicates polybot-live.js tradingLoop
+ * Check and redeem previous markets - wrapper for core module
+ */
+async function checkAndRedeemPreviousMarkets() {
+  // This is called periodically by the core trading loop
+  // Implementation can be added here if needed
+  // For now, polybotTrader handles redemption internally
+}
+
+/**
+ * Main trading loop - uses core module (ensures changes to npm run live automatically reflect here)
  */
 async function tradingLoop() {
-  if (!botState.isRunning) return;
-  
-  try {
-    // Check market expiration (like polybot-live.js line 741-744)
-    if (isMarketExpired(botState.currentMarket)) {
-      console.log('[Server] Market expired, switching to next market...');
-      // TODO: Implement market switching
-      return;
-    }
-    
-    // Update market odds
-    await updateMarketOdds();
-    
-    // Get current price
-    const currentPrice = state.getCurrentPrice();
-    if (!currentPrice) return;
-    
-    // Get strike price
-    const strikePrice = botState.currentMarket?.openingPrice?.openPrice || botState.currentMarket?.strikePrice;
-    
-    // Generate prediction
-    const prediction = predict(strikePrice);
-    if (!prediction?.pUp) return;
-    
-    const pmUp = botState.currentMarket?.oddsUp ?? botState.currentMarket?.pmUp ?? null;
-    if (pmUp === null) return;
-    
-    // Calculate time remaining
-    let timeRemainingMs = null;
-    let marketDurationMs = null;
-    if (botState.currentMarket?.endDate && botState.currentMarket?.startDate) {
-      const endTime = new Date(botState.currentMarket.endDate).getTime();
-      const startTime = new Date(botState.currentMarket.startDate).getTime();
-      timeRemainingMs = endTime - Date.now();
-      marketDurationMs = endTime - startTime;
-    } else if (botState.currentMarket?.endDate) {
-      const endTime = new Date(botState.currentMarket.endDate).getTime();
-      timeRemainingMs = endTime - Date.now();
-      const timeframeDurations = {
-        '15m': 15 * 60 * 1000,
-        '1h': 60 * 60 * 1000,
-        '4h': 4 * 60 * 60 * 1000,
-        'daily': 24 * 60 * 60 * 1000,
-        'weekly': 7 * 24 * 60 * 60 * 1000
-      };
-      marketDurationMs = timeframeDurations[botState.selectedTimeframe] || 15 * 60 * 1000;
-    }
-    
-    // Get orderbook data
-    const orderbookUp = botState.currentMarket?.orderbooks?.up || null;
-    const orderbookDown = botState.currentMarket?.orderbooks?.down || null;
-    
-    // Process edge using strategy module
-    const signal = processEdge(prediction, pmUp, {
-      marketId: botState.currentMarket?.marketId || botState.currentMarket?.id,
-      marketSlug: botState.currentMarket?.slug || null,
-      marketTimeframe: botState.selectedTimeframe || null,
-      currentPrice,
-      strikePrice,
-      timeRemainingMs,
-      marketDurationMs,
-      orderbookUp,
-      orderbookDown
-    });
-    
-    const edge = signal.edge;
-    
-    // Execute trade if enabled (like polybot-live.js line 809-811)
-    if (botState.tradingEnabled && edge.stable && (edge.action === 'BUY_UP' || edge.action === 'BUY_DOWN')) {
-      const direction = edge.action === 'BUY_UP' ? 'UP' : 'DOWN';
-      const edgeValue = edge.action === 'BUY_UP' ? edge.edgeUp : edge.edgeDown;
-      
-      // Check minimum edge threshold (like polybot-live.js line 666)
-      const MIN_EDGE_THRESHOLD = 0.05;
-      if (edgeValue >= MIN_EDGE_THRESHOLD) {
-        try {
-          const result = await polybotTrader.executeSignal(direction, 'BUY', 5);
-          
-          if (result?.success && result.filled) {
-            const actualUSDValue = result.size * result.price;
-            
-            // Track trade (like polybot-live.js line 696-712)
-            const trade = {
-              timestamp: Date.now(),
-              direction,
-              action: 'BUY',
-              size: result.size,
-              price: result.price,
-              usdValue: actualUSDValue,
-              orderId: result.orderId,
-              edge: edgeValue,
-              reason: edge.reason,
-              status: 'FILLED',
-              verified: true
-            };
-            
-            botState.recentTrades.unshift(trade);
-            if (botState.recentTrades.length > 10) {
-              botState.recentTrades.pop();
-            }
-            
-            console.log(`[Server] ✅ Trade FILLED: ${direction} ${result.size?.toFixed(2)} @ $${result.price?.toFixed(4)} ($${actualUSDValue.toFixed(2)})`);
-          }
-        } catch (error) {
-          console.error(`[Server] Trade failed: ${error.message}`);
-        }
-      }
-    }
-    
-    // Get wallet status
-    const walletStatus = await getWalletStatus();
-    
-    // Update state
-    botState.lastUpdate = Date.now();
-    botState.currentPrediction = prediction;
-    botState.currentSignal = signal;
-    botState.currentEdge = edge;
-    botState.walletStatus = walletStatus;
-    botState.currentPrice = currentPrice;
-    
-    // Broadcast update
-    broadcast({
-      type: 'update',
-      data: {
-        currentPrice,
-        strikePrice,
-        prediction,
-        edge,
-        signal,
-        market: botState.currentMarket,
-        walletStatus,
-        recentTrades: botState.recentTrades,
-        timestamp: Date.now()
-      }
-    });
-    
-  } catch (error) {
-    console.error('Error in trading loop:', error.message);
-  }
+  // Use core trading loop with server-specific wrappers
+  await coreTradingLoop(
+    botState,
+    executeTrade,
+    updateMarketOdds,
+    getWalletStatus,
+    broadcast
+  );
 }
 
 // API Routes
@@ -437,170 +436,26 @@ app.post('/api/start', async (req, res) => {
       binanceWS.disconnect();
     }
     
-    console.log('[Server] Starting bot - replicating npm run live flow...');
+    console.log('[Server] Starting bot - using shared core logic (changes to npm run live automatically reflect here)...');
     
-    // Step 1: Initialize polybot trader (like polybot-live.js line 1024)
-    console.log('[Server] [1/6] Initializing trader...');
-    if (!polybotTrader.initialized) {
-      try {
-        // Verify getContracts is available before initializing
-        const { getContracts } = require('./src/utils/contracts');
-        if (typeof getContracts !== 'function') {
-          throw new Error('getContracts is not a function - check src/utils/contracts.js');
-        }
-        console.log('[Server]   Verified getContracts is available');
-        
-        await polybotTrader.initialize();
-        console.log('[Server] ✓ Trader initialized');
-        console.log(`[Server]   Wallet: ${polybotTrader.wallet?.address}`);
-      } catch (error) {
-        console.error('[Server] ✗ Trader initialization failed:', error.message);
-        console.error('[Server]   Stack:', error.stack);
-        throw error;
+    // Use core initialization (ensures consistency with polybot-live.js)
+    try {
+      // Verify getContracts is available before initializing
+      const { getContracts } = require('./src/utils/contracts');
+      if (typeof getContracts !== 'function') {
+        throw new Error('getContracts is not a function - check src/utils/contracts.js');
       }
+      console.log('[Server]   Verified getContracts is available');
+    } catch (error) {
+      console.error('[Server] ✗ Contract verification failed:', error.message);
+      throw error;
     }
     
-    // Record starting balance for P&L tracking (like polybot-live.js line 1029-1033)
-    botState.sessionStartTime = Date.now();
-    const usdcContract = new ethers.Contract(USDC_E_CONTRACT, ERC20_ABI, polybotTrader.provider);
-    const usdcBalance = await usdcContract.balanceOf(polybotTrader.wallet.address);
-    botState.startingUSDCBalance = parseFloat(ethers.formatUnits(usdcBalance, 6));
-    console.log(`[Server]   Starting USDC.e: $${botState.startingUSDCBalance.toFixed(2)}`);
-    
-    // Step 2: Initialize Binance data (like polybot-live.js line 1036-1038)
-    console.log('[Server] [2/6] Fetching historical BTC data...');
-    await binanceREST.coldStart();
-    console.log('[Server] ✓ Historical data loaded');
-    
-    // Step 3: Connect WebSocket (like polybot-live.js line 1041-1044)
-    console.log('[Server] [3/6] Connecting to Binance WebSocket...');
-    binanceWS.connect();
-    await new Promise(resolve => setTimeout(resolve, 3000));
-    console.log('[Server] ✓ WebSocket connected');
-    
-    // Step 4: Find market (like polybot-live.js line 1052-1058)
-    console.log(`[Server] [4/6] Finding ${timeframe || '15m'} market...`);
-    const markets = await findMarketsByTimeframe(timeframe || '15m');
-    if (!markets || markets.length === 0) {
-      return res.status(400).json({ error: `No ${timeframe} markets found` });
-    }
-    
-    const latestMarket = markets[0];
-    console.log(`[Server] ✓ Found: ${latestMarket.question || latestMarket.slug}`);
-    
-    // Step 5: Setup market with comprehensive data (like polybot-live.js findAndSetupMarket)
-    let resolvedMarket = latestMarket;
-    
-    if (latestMarket.slug) {
-      console.log(`[Server]   Resolving market via getMarketBySlug...`);
-      try {
-        const marketWithTokenIds = await getMarketBySlug(latestMarket.slug);
-        if (marketWithTokenIds && marketWithTokenIds.upTokenId && marketWithTokenIds.downTokenId) {
-          resolvedMarket = { ...latestMarket, ...marketWithTokenIds };
-          console.log(`[Server]   ✓ Token IDs resolved`);
-        }
-      } catch (error) {
-        console.log(`[Server]   Could not resolve via slug: ${error.message}`);
-      }
-    }
-    
-    const marketData = await getMarketData(resolvedMarket);
-    if (marketData) {
-      Object.assign(resolvedMarket, marketData);
-    }
-    
-    // Get opening price (like polybot-live.js line 328-356)
-    const slug = resolvedMarket.slug;
-    if (slug) {
-      const isBTCMarket = slug.includes('btc-updown-15m-') || 
-                          slug.includes('btc-updown-1h-') ||
-                          slug.includes('btc-updown-4h-') ||
-                          slug.includes('bitcoin-up-or-down');
-      
-      if (isBTCMarket) {
-        console.log(`[Server]   Scraping opening price from ${slug}...`);
-        try {
-          const webScrapedPrice = await scrapePriceToBeat(slug);
-          if (webScrapedPrice) {
-            resolvedMarket.openingPrice = {
-              openPrice: webScrapedPrice,
-              openTime: new Date(marketData?.startDate || new Date()),
-              source: 'Chainlink (scraped from Polymarket)',
-              method: 'web_scraping'
-            };
-            resolvedMarket.strikePrice = webScrapedPrice;
-            console.log(`[Server]   ✓ Opening price: $${webScrapedPrice.toLocaleString()} (Chainlink)`);
-          }
-        } catch (error) {
-          console.log(`[Server]   Could not scrape price: ${error.message}`);
-        }
-      }
-    }
-    
-    // Get fresh odds (like polybot-live.js line 358-380)
-    const upTokenId = resolvedMarket.upTokenId;
-    const downTokenId = resolvedMarket.downTokenId;
-    
-    if (upTokenId && downTokenId) {
-      const hasActualTokenIds = upTokenId.toString().length > 10 && 
-                                downTokenId.toString().length > 10;
-      
-      if (hasActualTokenIds) {
-        console.log(`[Server]   Fetching live odds from CLOB...`);
-        try {
-          const freshOdds = await getLiveOddsFromTokenIds(upTokenId, downTokenId);
-          if (freshOdds?.odds?.up !== null) {
-            resolvedMarket.oddsUp = freshOdds.odds.up;
-            resolvedMarket.pmUp = freshOdds.odds.up;
-            resolvedMarket.oddsDown = freshOdds.odds.down;
-            resolvedMarket.bestBidAskUp = freshOdds.bestBidAsk?.up;
-            resolvedMarket.bestBidAskDown = freshOdds.bestBidAsk?.down;
-            console.log(`[Server]   ✓ UP: ${(freshOdds.odds.up * 100).toFixed(1)}% | DOWN: ${(freshOdds.odds.down * 100).toFixed(1)}%`);
-          }
-        } catch (error) {
-          console.log(`[Server]   Could not fetch odds: ${error.message}`);
-        }
-      }
-    }
-    
-    // Step 6: Set market in trader and calculate starting portfolio (like polybot-live.js line 1061-1097)
-    console.log(`[Server] [5/6] Setting up trading...`);
-    if (tradingEnabled && resolvedMarket.slug) {
-      try {
-        await polybotTrader.setMarket(timeframe || '15m', resolvedMarket.slug);
-        console.log(`[Server]   Calculating starting portfolio value...`);
-        
-        const balances = await polybotTrader.getBalances();
-        const upOdds = resolvedMarket.oddsUp ?? 0.5;
-        const downOdds = resolvedMarket.oddsDown ?? 0.5;
-        
-        const upValue = balances.UP * upOdds;
-        const downValue = balances.DOWN * downOdds;
-        botState.startingTokenValue = upValue + downValue;
-        botState.startingPortfolioValue = botState.startingUSDCBalance + botState.startingTokenValue;
-        
-        console.log(`[Server]   Starting Portfolio:`);
-        console.log(`[Server]     USDC.e:  $${botState.startingUSDCBalance.toFixed(2)}`);
-        if (balances.UP > 0 || balances.DOWN > 0) {
-          console.log(`[Server]     UP tokens: ${balances.UP.toFixed(2)} ($${upValue.toFixed(2)})`);
-          console.log(`[Server]     DOWN tokens: ${balances.DOWN.toFixed(2)} ($${downValue.toFixed(2)})`);
-        }
-        console.log(`[Server]     Total:   $${botState.startingPortfolioValue.toFixed(2)}`);
-      } catch (error) {
-        console.log(`[Server]   Could not set market in trader: ${error.message}`);
-        botState.startingPortfolioValue = botState.startingUSDCBalance;
-        botState.startingTokenValue = 0;
-      }
-    } else {
-      botState.startingPortfolioValue = botState.startingUSDCBalance;
-      botState.startingTokenValue = 0;
-    }
+    // Initialize bot using core module (same logic as polybot-live.js)
+    const resolvedMarket = await coreInitializeBot(botState, timeframe || '15m', tradingEnabled || false);
     
     // Set bot state
     botState.isRunning = true;
-    botState.currentMarket = resolvedMarket;
-    botState.selectedTimeframe = timeframe || '15m';
-    botState.tradingEnabled = tradingEnabled || false;
     
     console.log(`[Server] [6/6] Starting trading loop...`);
     console.log(`[Server] ✓ Bot started successfully`);
@@ -608,9 +463,9 @@ app.post('/api/start', async (req, res) => {
     console.log(`[Server]   Timeframe: ${botState.selectedTimeframe}`);
     console.log(`[Server]   Market: ${resolvedMarket.question?.substring(0, 50) || resolvedMarket.slug}`);
     
-    // Start update loop (like polybot-live.js line 1122)
+    // Start update loop (every 0.5 seconds)
     await tradingLoop();
-    botState.updateInterval = setInterval(tradingLoop, 5000);
+    botState.updateInterval = setInterval(tradingLoop, 500);
     
     // Create a clean state object without circular references
     const cleanState = {
@@ -684,6 +539,162 @@ app.post('/api/stop', async (req, res) => {
     
     res.json({ success: true, state: cleanState });
   } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+/**
+ * Exit a single position
+ */
+app.post('/api/exit-position', async (req, res) => {
+  try {
+    const { direction, size } = req.body;
+    
+    if (!direction || !size) {
+      return res.status(400).json({ error: 'Direction and size are required' });
+    }
+    
+    if (!botState.isRunning || !botState.tradingEnabled) {
+      return res.status(400).json({ error: 'Bot must be running with trading enabled' });
+    }
+    
+    if (!polybotTrader.initialized) {
+      return res.status(400).json({ error: 'Trader not initialized' });
+    }
+    
+    if (!botState.currentMarket?.slug) {
+      return res.status(400).json({ error: 'No active market' });
+    }
+    
+    console.log(`[Server] Exiting position: ${direction} ${size} tokens`);
+    
+    // Ensure market is set
+    await polybotTrader.setMarket(botState.selectedTimeframe, botState.currentMarket.slug);
+    
+    // Execute sell order
+    const result = await polybotTrader.executeSignal(direction.toUpperCase(), 'SELL', parseFloat(size));
+    
+    if (result?.success) {
+      console.log(`[Server] ✅ Position exited: ${direction} ${result.size?.toFixed(2)} @ $${result.price?.toFixed(4)}`);
+      
+      // Add exit trade to recent trades
+      const exitTrade = {
+        timestamp: Date.now(),
+        direction: direction.toUpperCase(),
+        action: 'SELL',
+        size: result.size,
+        price: result.price,
+        usdValue: result.size * result.price,
+        orderId: result.orderId,
+        status: 'FILLED',
+        verified: true,
+        isExit: true
+      };
+      
+      botState.recentTrades.unshift(exitTrade);
+      if (botState.recentTrades.length > 10) {
+        botState.recentTrades.pop();
+      }
+      
+      // Broadcast update
+      broadcast({
+        type: 'position_exited',
+        data: {
+          trade: exitTrade,
+          timestamp: Date.now()
+        }
+      });
+      
+      res.json({ success: true, result });
+    } else {
+      res.status(500).json({ error: result?.error || 'Failed to exit position' });
+    }
+  } catch (error) {
+    console.error('[Server] Error exiting position:', error.message);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+/**
+ * Exit all positions
+ */
+app.post('/api/exit-all', async (req, res) => {
+  try {
+    if (!botState.isRunning || !botState.tradingEnabled) {
+      return res.status(400).json({ error: 'Bot must be running with trading enabled' });
+    }
+    
+    if (!polybotTrader.initialized) {
+      return res.status(400).json({ error: 'Trader not initialized' });
+    }
+    
+    if (!botState.currentMarket?.slug) {
+      return res.status(400).json({ error: 'No active market' });
+    }
+    
+    console.log(`[Server] Exiting all positions...`);
+    
+    // Ensure market is set
+    await polybotTrader.setMarket(botState.selectedTimeframe, botState.currentMarket.slug);
+    
+    // Close all positions
+    const results = await polybotTrader.closeAllPositions();
+    
+    const exitedTrades = [];
+    
+    if (results.UP?.success) {
+      const exitTrade = {
+        timestamp: Date.now(),
+        direction: 'UP',
+        action: 'SELL',
+        size: results.UP.size,
+        price: results.UP.price,
+        usdValue: results.UP.value,
+        orderId: results.UP.orderId,
+        status: 'FILLED',
+        verified: true,
+        isExit: true
+      };
+      exitedTrades.push(exitTrade);
+      botState.recentTrades.unshift(exitTrade);
+    }
+    
+    if (results.DOWN?.success) {
+      const exitTrade = {
+        timestamp: Date.now(),
+        direction: 'DOWN',
+        action: 'SELL',
+        size: results.DOWN.size,
+        price: results.DOWN.price,
+        usdValue: results.DOWN.value,
+        orderId: results.DOWN.orderId,
+        status: 'FILLED',
+        verified: true,
+        isExit: true
+      };
+      exitedTrades.push(exitTrade);
+      botState.recentTrades.unshift(exitTrade);
+    }
+    
+    // Keep only last 10 trades
+    if (botState.recentTrades.length > 10) {
+      botState.recentTrades = botState.recentTrades.slice(0, 10);
+    }
+    
+    console.log(`[Server] ✅ Exited ${exitedTrades.length} position(s)`);
+    
+    // Broadcast update
+    broadcast({
+      type: 'all_positions_exited',
+      data: {
+        trades: exitedTrades,
+        timestamp: Date.now()
+      }
+    });
+    
+    res.json({ success: true, results, exitedTrades });
+  } catch (error) {
+    console.error('[Server] Error exiting all positions:', error.message);
     res.status(500).json({ error: error.message });
   }
 });

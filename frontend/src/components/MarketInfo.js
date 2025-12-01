@@ -1,7 +1,21 @@
 import React from 'react';
 import './MarketInfo.css';
 
-function MarketInfo({ market, currentPrice, timeframe }) {
+function MarketInfo({ market, currentPrice, timeframe, isLoading, isRunning, dataStaleAt }) {
+  if (isLoading) {
+    return (
+      <div className="market-info">
+        <h2>📊 Market Info</h2>
+        <div className="market-empty">
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', justifyContent: 'center' }}>
+            <div className="loading-spinner-small"></div>
+            <p>Loading market data...</p>
+          </div>
+        </div>
+      </div>
+    );
+  }
+  
   if (!market) {
     return (
       <div className="market-info">
@@ -24,7 +38,7 @@ function MarketInfo({ market, currentPrice, timeframe }) {
   const strikePrice = market.openingPrice?.openPrice || market.strikePrice;
   const priceDiff = currentPrice && strikePrice ? currentPrice - strikePrice : null;
   const priceDiffStr = priceDiff !== null 
-    ? `${priceDiff >= 0 ? '+' : ''}$${Math.abs(priceDiff).toFixed(2)}`
+    ? `${priceDiff >= 0 ? '+' : '-'}$${Math.abs(priceDiff).toFixed(2)}`
     : 'N/A';
   const currentWinning = priceDiff !== null ? (priceDiff >= 0 ? 'UP' : 'DOWN') : '?';
 
@@ -42,9 +56,26 @@ function MarketInfo({ market, currentPrice, timeframe }) {
     }
   }
 
+  // Check if data is stale (bot stopped)
+  const isStale = !isRunning && dataStaleAt;
+  const staleAge = isStale ? Math.floor((Date.now() - dataStaleAt) / 1000) : 0;
+
   return (
-    <div className="market-info">
-      <h2>📊 Market Info</h2>
+    <div className={`market-info ${isStale ? 'data-stale' : ''}`}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
+        <h2>📊 Market Info</h2>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          {isRunning ? (
+            <span className="status-dot live" title="Bot is running - Data is live">
+              <span className="dot"></span> Live
+            </span>
+          ) : isStale ? (
+            <span className="status-dot stopped" title={`Bot is stopped - Data is ${staleAge}s old`}>
+              <span className="dot"></span> Stopped
+            </span>
+          ) : null}
+        </div>
+      </div>
       
       <div className="market-name">
         {market.question || market.slug || 'N/A'}

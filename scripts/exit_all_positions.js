@@ -100,3 +100,4 @@ async function exitAllPositions() {
 // Run
 exitAllPositions().then(() => process.exit(0));
 
+

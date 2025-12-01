@@ -95,3 +95,4 @@ If something doesn't work:
 
 **Everything looks good! Ready to start the frontend.** 🚀
 
+
