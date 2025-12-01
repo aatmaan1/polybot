@@ -236,24 +236,24 @@ async function updateMarketOdds() {
     } else {
       // Keep retrying scraping until we get it - NO FALLBACK MECHANISMS
       // This will retry every 0.5 seconds (same as the update interval)
-      const slug = marketData.slug || botState.currentMarket.slug;
-      
+    const slug = marketData.slug || botState.currentMarket.slug;
+    
       if (slug) {
-        const isBTCMarket = slug.includes('btc-updown-15m-') || 
-                            slug.includes('btc-updown-1h-') ||
-                            slug.includes('btc-updown-4h-') ||
-                            slug.includes('bitcoin-up-or-down');
-        
-        if (isBTCMarket) {
-          try {
-            const webScrapedPrice = await scrapePriceToBeat(slug);
-            if (webScrapedPrice) {
-              openingPrice = webScrapedPrice;
-              strikePrice = webScrapedPrice;
-            }
+      const isBTCMarket = slug.includes('btc-updown-15m-') || 
+                          slug.includes('btc-updown-1h-') ||
+                          slug.includes('btc-updown-4h-') ||
+                          slug.includes('bitcoin-up-or-down');
+      
+      if (isBTCMarket) {
+        try {
+          const webScrapedPrice = await scrapePriceToBeat(slug);
+          if (webScrapedPrice) {
+            openingPrice = webScrapedPrice;
+            strikePrice = webScrapedPrice;
+          }
             // If scraping fails or returns null, openingPrice stays null
             // Frontend will show "N/A" until we successfully scrape it
-          } catch (error) {
+        } catch (error) {
             // Silently fail - will retry on next update (0.5 seconds)
             // No fallback mechanisms - only use scraped price
           }
@@ -293,16 +293,16 @@ async function updateMarketOdds() {
       botState.currentMarket.orderbooks = freshOdds?.orderbooks ?? marketData.orderbooks ?? botState.currentMarket.orderbooks;
       botState.currentMarket.endDate = marketData.endDate || botState.currentMarket.endDate;
     }
-    
+      
     // ALWAYS preserve/update opening price if we have it (independent of odds availability)
-    if (openingPrice) {
-      botState.currentMarket.openingPrice = {
-        openPrice: openingPrice,
+      if (openingPrice) {
+        botState.currentMarket.openingPrice = {
+          openPrice: openingPrice,
         openTime: botState.currentMarket?.openingPrice?.openTime || new Date(marketData.startDate || botState.currentMarket.startDate || Date.now()),
-        source: 'Chainlink (scraped from Polymarket)',
-        method: 'web_scraping'
-      };
-      botState.currentMarket.strikePrice = openingPrice;
+          source: 'Chainlink (scraped from Polymarket)',
+          method: 'web_scraping'
+        };
+        botState.currentMarket.strikePrice = openingPrice;
     } else if (hasScrapedOpeningPrice) {
       // Even if openingPrice variable is null, preserve the existing scraped one
       // This shouldn't happen, but just in case
