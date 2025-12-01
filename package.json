@@ -32,7 +32,11 @@
     "live": "node polybot-live.js",
     "bot": "node polybot-live.js",
     "exit:all": "node scripts/exit_all_positions.js",
-    "balance": "node scripts/check_balance.js"
+    "balance": "node scripts/check_balance.js",
+    "collect:data": "node collect_market_data.js",
+    "collect:data:no-sleep": "./run_collector_no_sleep.sh",
+    "collect:24h": "./start_collector_24h.sh",
+    "collect:24h:pm2": "./start_collector_pm2_24h.sh"
   },
   "dependencies": {
     "@polymarket/clob-client": "^1.5.1",
