@@ -21,7 +21,7 @@ const axios = require('axios');
 const { getSecret, getConfig } = require('../utils/config');
 const { getMarketBySlug } = require('../polymarket/gamma');
 const { findMarketsByTimeframe } = require('../polymarket/market_monitor');
-const { getContracts } = require('@polymarket/order-utils');
+const { getContracts } = require('../utils/contracts');
 const clob = require('../polymarket/clob');
 
 // Constants

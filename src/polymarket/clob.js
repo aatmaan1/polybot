@@ -481,7 +481,7 @@ class PolymarketCLOB {
       
       // Fetch current on-chain nonce
       const { ethers } = require('ethers');
-      const { getContracts } = require('@polymarket/order-utils');
+      const { getContracts } = require('../utils/contracts');
       const provider = new ethers.JsonRpcProvider('https://polygon-rpc.com/');
       const contracts = getContracts(137);
       const EXCHANGE_ABI = [{

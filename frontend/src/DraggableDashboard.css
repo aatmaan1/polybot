@@ -1,0 +1,92 @@
+.react-grid-layout {
+  position: relative;
+  transition: height 200ms ease;
+}
+
+.react-grid-item {
+  transition: all 200ms ease;
+  transition-property: left, top, width, height;
+  background: transparent;
+}
+
+.react-grid-item.cssTransforms {
+  transition-property: transform, width, height;
+}
+
+.react-grid-item.resizing {
+  transition: none;
+  z-index: 1;
+  will-change: width, height;
+}
+
+.react-grid-item.react-draggable-dragging {
+  transition: none;
+  z-index: 3;
+  will-change: transform;
+}
+
+.react-grid-item.dropping {
+  visibility: hidden;
+}
+
+.react-grid-item.react-grid-placeholder {
+  background: #f0f0f0;
+  opacity: 0.2;
+  transition-duration: 100ms;
+  z-index: 2;
+  -webkit-user-select: none;
+  -moz-user-select: none;
+  -ms-user-select: none;
+  -o-user-select: none;
+  user-select: none;
+  border: 2px dashed #d0d0d0;
+  border-radius: 4px;
+}
+
+.react-grid-item > .react-resizable-handle {
+  position: absolute;
+  width: 20px;
+  height: 20px;
+  bottom: 0;
+  right: 0;
+  cursor: se-resize;
+  background: url('data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iNiIgaGVpZ2h0PSI2IiB2aWV3Qm94PSIwIDAgNiA2IiB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciPjxwYXRoIGQ9Im0wIDZsNi02aC0ydi0yaC0ydjJoLTJ6IiBmaWxsPSIjOTk5Ii8+PC9zdmc+') no-repeat;
+  background-position: bottom right;
+  padding: 0 3px 3px 0;
+  background-repeat: no-repeat;
+  background-origin: content-box;
+  box-sizing: border-box;
+  opacity: 0;
+  transition: opacity 0.2s;
+}
+
+.react-grid-item:hover > .react-resizable-handle {
+  opacity: 0.5;
+}
+
+.react-grid-item.react-resizable-handle-se {
+  cursor: se-resize;
+}
+
+.react-grid-item.react-resizable-handle-sw {
+  cursor: sw-resize;
+}
+
+.react-grid-item.react-resizable-handle-nw {
+  cursor: nw-resize;
+}
+
+.react-grid-item.react-resizable-handle-ne {
+  cursor: ne-resize;
+}
+
+.react-grid-item.react-resizable-handle-w,
+.react-grid-item.react-resizable-handle-e {
+  cursor: ew-resize;
+}
+
+.react-grid-item.react-resizable-handle-n,
+.react-grid-item.react-resizable-handle-s {
+  cursor: ns-resize;
+}
+

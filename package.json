@@ -31,6 +31,9 @@
     "test:bot": "node test_run_bot.js",
     "live": "node polybot-live.js",
     "bot": "node polybot-live.js",
+    "server": "node server.js",
+    "frontend": "cd frontend && npm start",
+    "frontend:build": "cd frontend && npm run build",
     "exit:all": "node scripts/exit_all_positions.js",
     "balance": "node scripts/check_balance.js",
     "collect:data": "node collect_market_data.js",
@@ -43,8 +46,10 @@
     "@polymarket/order-utils": "^2.0.0",
     "axios": "^1.7.0",
     "cheerio": "^1.1.2",
+    "cors": "^2.8.5",
     "dotenv": "^16.4.0",
     "ethers": "^6.12.0",
+    "express": "^4.22.0",
     "ws": "^8.16.0"
   },
   "devDependencies": {
