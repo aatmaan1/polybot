@@ -35,7 +35,9 @@ function MarketInfo({ market, currentPrice, timeframe, isLoading, isRunning, dat
   const upPercent = (pmUp * 100).toFixed(1);
   const downPercent = (pmDown * 100).toFixed(1);
 
-  const strikePrice = market.openingPrice?.openPrice || market.strikePrice;
+  // Only use scraped opening price - NO FALLBACK MECHANISMS
+  // If scraping hasn't succeeded yet, show "N/A"
+  const strikePrice = market.openingPrice?.openPrice || null;
   const priceDiff = currentPrice && strikePrice ? currentPrice - strikePrice : null;
   const priceDiffStr = priceDiff !== null 
     ? `${priceDiff >= 0 ? '+' : '-'}$${Math.abs(priceDiff).toFixed(2)}`

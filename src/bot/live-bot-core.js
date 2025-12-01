@@ -60,10 +60,14 @@ async function switchToNextMarket(botState, updateMarketOdds, broadcast) {
 
   const marketData = await getMarketData(resolvedMarket);
   if (marketData) {
-    Object.assign(resolvedMarket, marketData);
+    // Exclude strikePrice from marketData - we only want scraped prices, not parsed ones
+    const { strikePrice: _, ...marketDataWithoutStrikePrice } = marketData;
+    Object.assign(resolvedMarket, marketDataWithoutStrikePrice);
   }
 
-  // Get opening price
+  // Get opening price - NO FALLBACK MECHANISMS
+  // Only use scraped price. If scraping fails, leave it null/undefined.
+  // The updateMarketOdds function will keep retrying every 0.5 seconds until it succeeds.
   if (resolvedMarket.slug) {
     const isBTCMarket = resolvedMarket.slug.includes('btc-updown-') || 
                         resolvedMarket.slug.includes('bitcoin-up-or-down');
@@ -78,10 +82,23 @@ async function switchToNextMarket(botState, updateMarketOdds, broadcast) {
             method: 'web_scraping'
           };
           resolvedMarket.strikePrice = webScrapedPrice;
+        } else {
+          // Explicitly clear strikePrice if scraping returned null
+          resolvedMarket.strikePrice = null;
+          resolvedMarket.openingPrice = null;
         }
+        // If scraping fails or returns null, don't set anything
+        // updateMarketOdds will keep retrying every 0.5 seconds
       } catch (error) {
-        console.log(`[BotCore] Could not scrape price: ${error.message}`);
+        console.log(`[BotCore] Could not scrape price: ${error.message} - will retry in updateMarketOdds`);
+        // Explicitly clear strikePrice and openingPrice if scraping failed
+        resolvedMarket.strikePrice = null;
+        resolvedMarket.openingPrice = null;
       }
+    } else {
+      // Not a BTC market - clear strikePrice and openingPrice
+      resolvedMarket.strikePrice = null;
+      resolvedMarket.openingPrice = null;
     }
   }
 
@@ -147,8 +164,9 @@ async function tradingLoop(botState, executeTrade, updateMarketOdds, getWalletSt
     // Get current price
     const currentPrice = state.getCurrentPrice();
     
-    // Get strike price
-    const strikePrice = botState.currentMarket?.openingPrice?.openPrice || botState.currentMarket?.strikePrice;
+    // Get strike price - only use scraped opening price, no fallbacks
+    // If scraping hasn't succeeded yet, strikePrice will be null and prediction won't run
+    const strikePrice = botState.currentMarket?.openingPrice?.openPrice || null;
 
     // Get market odds
     const pmUp = botState.currentMarket?.oddsUp ?? botState.currentMarket?.pmUp ?? null;
@@ -340,10 +358,14 @@ async function initializeBot(botState, timeframe, tradingEnabled) {
 
   const marketData = await getMarketData(resolvedMarket);
   if (marketData) {
-    Object.assign(resolvedMarket, marketData);
+    // Exclude strikePrice from marketData - we only want scraped prices, not parsed ones
+    const { strikePrice: _, ...marketDataWithoutStrikePrice } = marketData;
+    Object.assign(resolvedMarket, marketDataWithoutStrikePrice);
   }
 
-  // Get opening price
+  // Get opening price - NO FALLBACK MECHANISMS
+  // Only use scraped price. If scraping fails, leave it null/undefined.
+  // The updateMarketOdds function will keep retrying every 0.5 seconds until it succeeds.
   if (resolvedMarket.slug) {
     const isBTCMarket = resolvedMarket.slug.includes('btc-updown-') || 
                         resolvedMarket.slug.includes('bitcoin-up-or-down');
@@ -358,10 +380,23 @@ async function initializeBot(botState, timeframe, tradingEnabled) {
             method: 'web_scraping'
           };
           resolvedMarket.strikePrice = webScrapedPrice;
+        } else {
+          // Explicitly clear strikePrice if scraping returned null
+          resolvedMarket.strikePrice = null;
+          resolvedMarket.openingPrice = null;
         }
+        // If scraping fails or returns null, don't set anything
+        // updateMarketOdds will keep retrying every 0.5 seconds
       } catch (error) {
-        console.log(`[BotCore] Could not scrape price: ${error.message}`);
+        console.log(`[BotCore] Could not scrape price: ${error.message} - will retry in updateMarketOdds`);
+        // Explicitly clear strikePrice and openingPrice if scraping failed
+        resolvedMarket.strikePrice = null;
+        resolvedMarket.openingPrice = null;
       }
+    } else {
+      // Not a BTC market - clear strikePrice and openingPrice
+      resolvedMarket.strikePrice = null;
+      resolvedMarket.openingPrice = null;
     }
   }
 

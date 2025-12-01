@@ -234,7 +234,8 @@ async function updateMarketOdds() {
       openingPrice = botState.currentMarket.openingPrice.openPrice;
       strikePrice = openingPrice;
     } else {
-      // Only try to scrape if we don't have one already
+      // Keep retrying scraping until we get it - NO FALLBACK MECHANISMS
+      // This will retry every 0.5 seconds (same as the update interval)
       const slug = marketData.slug || botState.currentMarket.slug;
       
       if (slug) {
@@ -250,16 +251,16 @@ async function updateMarketOdds() {
               openingPrice = webScrapedPrice;
               strikePrice = webScrapedPrice;
             }
+            // If scraping fails or returns null, openingPrice stays null
+            // Frontend will show "N/A" until we successfully scrape it
           } catch (error) {
-            // Silently fail
+            // Silently fail - will retry on next update (0.5 seconds)
+            // No fallback mechanisms - only use scraped price
           }
         }
       }
-      
-      // Fallback to existing strikePrice or marketData, but only if we don't have scraped price
-      if (!openingPrice) {
-        strikePrice = botState.currentMarket?.strikePrice || marketData.strikePrice;
-      }
+      // NO FALLBACK - if scraping fails, openingPrice and strikePrice remain null
+      // Frontend will display "N/A" until scraping succeeds
     }
 
     let freshOdds = null;
@@ -307,6 +308,15 @@ async function updateMarketOdds() {
       // This shouldn't happen, but just in case
       strikePrice = botState.currentMarket.openingPrice.openPrice;
       botState.currentMarket.strikePrice = strikePrice;
+    } else {
+      // If we don't have a scraped price, explicitly set to null/undefined
+      // This ensures frontend shows "N/A" and we keep retrying
+      botState.currentMarket.strikePrice = null;
+      // Also clear openingPrice to ensure frontend shows "N/A"
+      // Don't keep old/incorrect openingPrice values
+      if (!hasScrapedOpeningPrice) {
+        botState.currentMarket.openingPrice = null;
+      }
     }
   } catch (error) {
     // Silently fail
