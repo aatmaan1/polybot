@@ -499,7 +499,7 @@ function App() {
     <div className="app">
       <header className="app-header">
         <div className="header-content">
-          <h1>🤖 Polybot Live Dashboard</h1>
+          <h1>🧠 Polybot Mind Dashboard</h1>
           <div className="header-status">
             <span className={`status-indicator ${wsConnected ? 'connected' : 'disconnected'}`}>
               {wsConnected ? '🟢 Connected' : '🔴 Disconnected'}
@@ -559,6 +559,8 @@ function App() {
               prediction={status?.prediction}
               edge={status?.edge}
               signal={status?.signal}
+              mindSignal={status?.mindSignal}
+              modelInfo={status?.modelInfo}
               isLoading={isStarting}
               hasMarket={!!status?.currentMarket}
               isRunning={status?.isRunning}

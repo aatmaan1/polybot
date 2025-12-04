@@ -16,6 +16,7 @@
     "test:module3": "node test_module3.js",
     "analyze": "node scripts/analyze_recommendations.js",
     "export": "node scripts/export_recommendations.js",
+    "export:market": "node scripts/export_market_data.js",
     "check:trading": "node scripts/check_trading_status.js",
     "test:order": "node scripts/test_order_placement.js",
     "test:tokenid": "node scripts/test_token_id_extraction.js",

@@ -3,19 +3,30 @@
  * 
  * This module contains the core bot logic that both the CLI and API server use.
  * Any changes here will automatically reflect in both npm run live and the frontend.
+ * 
+ * NOW POWERED BY: POLYBOT-MIND FINAL
+ * - Data-driven strategies from historical analysis
+ * - BTCMIND integration for directional confirmation
+ * - No stop loss (odds volatility is noise)
+ * - Target 100% (market resolution)
  */
 
 const binanceWS = require('../data/binance_ws');
 const binanceREST = require('../data/binance_rest');
 const state = require('../data/state');
 const { predict } = require('../model/prediction');
-const { processEdge } = require('./strategy');
+// Use POLYBOT-MIND FINAL strategy instead of old Module 2
+const { processSignal, processEdge, getModelInfo } = require('./strategy_mind');
 const { findMarketsByTimeframe, getMarketData } = require('../polymarket/market_monitor');
 const { getLiveOddsFromTokenIds } = require('../polymarket/odds');
 const { scrapePriceToBeat } = require('../polymarket/web_scraper');
 const { getMarketBySlug } = require('../polymarket/gamma');
 const polybotTrader = require('./polybot-trader');
 const { ethers } = require('ethers');
+
+// Log model info on load
+const modelInfo = getModelInfo();
+console.log(`[BotCore] Loaded ${modelInfo.name} v${modelInfo.version}`);
 
 const USDC_E_CONTRACT = '0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174';
 const ERC20_ABI = ['function balanceOf(address) view returns (uint256)'];
@@ -243,21 +254,50 @@ async function tradingLoop(botState, executeTrade, updateMarketOdds, getWalletSt
     // Get orderbook data
     const orderbookUp = botState.currentMarket?.orderbooks?.up || null;
     const orderbookDown = botState.currentMarket?.orderbooks?.down || null;
+    
+    // Get spread data
+    const spreadUp = botState.currentMarket?.bestBidAskUp ? 
+      (botState.currentMarket.bestBidAskUp.ask - botState.currentMarket.bestBidAskUp.bid) : 0.02;
+    const spreadDown = botState.currentMarket?.bestBidAskDown ? 
+      (botState.currentMarket.bestBidAskDown.ask - botState.currentMarket.bestBidAskDown.bid) : 0.02;
 
-    // Process edge using strategy module
-    const signal = processEdge(prediction, pmUp, {
-      marketId: botState.currentMarket?.marketId || botState.currentMarket?.id,
-      marketSlug: botState.currentMarket?.slug || null,
-      marketTimeframe: botState.selectedTimeframe || null,
-      currentPrice,
+    // Process signal using POLYBOT-MIND FINAL
+    const marketData = {
+      oddsUp: pmUp,
+      oddsDown: 1 - pmUp,
+      btcPrice: currentPrice,
       strikePrice,
       timeRemainingMs,
       marketDurationMs,
-      orderbookUp,
-      orderbookDown
+      spreadUp,
+      spreadDown,
+      bestBidUp: botState.currentMarket?.bestBidAskUp?.bid,
+      bestAskUp: botState.currentMarket?.bestBidAskUp?.ask,
+      bestBidDown: botState.currentMarket?.bestBidAskDown?.bid,
+      bestAskDown: botState.currentMarket?.bestBidAskDown?.ask,
+      priceVsStrike: strikePrice ? currentPrice - strikePrice : null,
+      priceVsStrikePercent: strikePrice ? ((currentPrice - strikePrice) / strikePrice) * 100 : null
+    };
+    
+    const signal = processSignal(marketData, {
+      marketId: botState.currentMarket?.marketId || botState.currentMarket?.id,
+      marketSlug: botState.currentMarket?.slug || null,
+      marketTimeframe: botState.selectedTimeframe || null
     });
 
     const edge = signal.edge;
+    
+    // Store POLYBOT-MIND signal info in botState for frontend
+    botState.mindSignal = {
+      direction: signal.direction,
+      confidence: signal.confidence,
+      rule: signal.rule,
+      entry: signal.entry,
+      target: signal.target,
+      stopLoss: signal.stopLoss,
+      reasoning: signal.reasoning,
+      warnings: signal.warnings
+    };
 
     // Execute trade if enabled
     if (botState.tradingEnabled && executeTrade && edge.stable && (edge.action === 'BUY_UP' || edge.action === 'BUY_DOWN')) {
@@ -288,6 +328,9 @@ async function tradingLoop(botState, executeTrade, updateMarketOdds, getWalletSt
           market: botState.currentMarket,
           walletStatus,
           recentTrades: botState.recentTrades || [],
+          // POLYBOT-MIND FINAL signal
+          mindSignal: botState.mindSignal,
+          modelInfo: getModelInfo(),
           // Include any other botState fields dynamically
           ...Object.fromEntries(
             Object.entries(botState).filter(([key]) => 

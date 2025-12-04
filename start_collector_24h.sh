@@ -26,3 +26,5 @@ caffeinate -d -i -m -s -u -w $$
 node collect_market_data.js
 
 
+
+

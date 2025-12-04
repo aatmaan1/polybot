@@ -302,3 +302,151 @@
     box-shadow: 0 0 0 0 rgba(239, 68, 68, 0);
   }
 }
+
+/* POLYBOT-MIND Specific Styles */
+.model-badge {
+  background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
+  color: #00d9ff;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 4px 8px;
+  border-radius: 4px;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+  border: 1px solid #00d9ff33;
+}
+
+.mind-signal-details {
+  background: linear-gradient(135deg, #f8f9fa 0%, #e9ecef 100%);
+  border: 1px solid #dee2e6;
+  border-radius: 8px;
+  padding: 16px;
+  margin: 12px 0;
+}
+
+.mind-strategy {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid #dee2e6;
+}
+
+.strategy-label {
+  font-size: 11px;
+  color: #6c757d;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+
+.strategy-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: #212529;
+}
+
+.mind-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.mind-metric {
+  background: white;
+  border: 1px solid #e9ecef;
+  border-radius: 6px;
+  padding: 10px;
+  text-align: center;
+}
+
+.mind-metric .metric-label {
+  font-size: 10px;
+  color: #6c757d;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  margin-bottom: 4px;
+}
+
+.mind-metric .metric-value {
+  font-size: 16px;
+  font-weight: 700;
+  color: #212529;
+}
+
+.mind-metric .metric-value.high {
+  color: #198754;
+}
+
+.mind-metric .metric-value.medium {
+  color: #fd7e14;
+}
+
+.mind-metric .metric-value.low {
+  color: #dc3545;
+}
+
+.mind-metric .metric-value.target {
+  color: #0d6efd;
+}
+
+.mind-metric .metric-value.stop {
+  color: #6c757d;
+}
+
+.mind-reasoning {
+  background: white;
+  border: 1px solid #e9ecef;
+  border-left: 3px solid #0d6efd;
+  border-radius: 4px;
+  padding: 12px;
+  margin-bottom: 8px;
+}
+
+.reason-item {
+  font-size: 12px;
+  color: #495057;
+  line-height: 1.5;
+  padding: 4px 0;
+}
+
+.reason-item:not(:last-child) {
+  border-bottom: 1px dashed #e9ecef;
+}
+
+.mind-warnings {
+  background: #fff3cd;
+  border: 1px solid #ffc107;
+  border-left: 3px solid #ffc107;
+  border-radius: 4px;
+  padding: 12px;
+}
+
+.warning-item {
+  font-size: 12px;
+  color: #856404;
+  line-height: 1.5;
+  padding: 4px 0;
+}
+
+.model-info-footer {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid #e5e5e5;
+}
+
+.model-features {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.feature-tag {
+  font-size: 10px;
+  color: #6c757d;
+  background: #f8f9fa;
+  border: 1px solid #e9ecef;
+  border-radius: 4px;
+  padding: 4px 8px;
+}

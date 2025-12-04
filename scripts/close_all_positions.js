@@ -178,3 +178,5 @@ async function closeAllPositions() {
 closeAllPositions();
 
 
+
+

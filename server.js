@@ -17,13 +17,18 @@ const binanceWS = require('./src/data/binance_ws');
 const binanceREST = require('./src/data/binance_rest');
 const state = require('./src/data/state');
 const { predict } = require('./src/model/prediction');
-const { processEdge } = require('./src/bot/strategy');
+// Use POLYBOT-MIND FINAL strategy
+const { processSignal, processEdge, getModelInfo } = require('./src/bot/strategy_mind');
 const { findMarketsByTimeframe, getMarketData } = require('./src/polymarket/market_monitor');
 const { getLiveOddsFromTokenIds } = require('./src/polymarket/odds');
 const { scrapePriceToBeat } = require('./src/polymarket/web_scraper');
 const { getMarketBySlug } = require('./src/polymarket/gamma');
 const polybotTrader = require('./src/bot/polybot-trader');
 const { ethers } = require('ethers');
+
+// Log model info
+const modelInfo = getModelInfo();
+console.log(`[Server] Loaded ${modelInfo.name} v${modelInfo.version}`);
 
 // Import shared bot core logic (ensures changes to npm run live automatically reflect here)
 const { 
@@ -721,6 +726,24 @@ app.get('/api/timeframes', (req, res) => {
     { value: 'weekly', label: 'Weekly' },
     { value: 'monthly', label: 'Monthly' }
   ]);
+});
+
+/**
+ * Get POLYBOT-MIND model info
+ */
+app.get('/api/model-info', (req, res) => {
+  res.json(getModelInfo());
+});
+
+/**
+ * Get current POLYBOT-MIND signal
+ */
+app.get('/api/mind-signal', (req, res) => {
+  res.json({
+    mindSignal: botState.mindSignal || null,
+    modelInfo: getModelInfo(),
+    timestamp: Date.now()
+  });
 });
 
 // Serve React app for all other routes (only if build exists)

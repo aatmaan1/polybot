@@ -106,3 +106,5 @@ print(gaps[['timestamp', 'timeDiff']])
 - Focus on active periods when laptop is awake
 
 
+
+
